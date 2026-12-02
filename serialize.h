@@ -77,3 +77,24 @@ void deserialize_minbyte_vec_ZZ(vec_ZZ& p, const long l, const int nbits, const 
 void deserialize_minbits_vec_poly_zz_pX(vec_zz_pX& p, const long n, const long d, const int nbits, const uint8_t* v, const size_t s);
 void deserialize_minbits_poly_zz_pX(zz_pX& p, const long d, const int nbits, const uint8_t* v, const size_t s);
 void deserialize_minbits_vec_zz_p(vec_zz_p& p, const long l, const int nbits, const uint8_t* v, const size_t s);
+
+
+// bit-packed fixed-width encodings (see serialize.cc for the format)
+// NOTE: guarded because this header has no global include guard
+#ifndef BLNS_SERIALIZE_PACKED_H
+#define BLNS_SERIALIZE_PACKED_H
+
+enum PackMode { PACK_UNIFORM, PACK_CENTERED };
+
+size_t calc_ser_size_packed(const long cnt, const int nbits);
+
+bool pack_vec_poly_zz_pX(uint8_t* v, const size_t s, const long n, const long d, const int nbits, const PackMode mode, const vec_zz_pX& p);
+bool unpack_vec_poly_zz_pX(vec_zz_pX& p, const long n, const long d, const int nbits, const PackMode mode, const uint8_t* v, const size_t s);
+bool pack_poly_zz_pX(uint8_t* v, const size_t s, const long d, const int nbits, const PackMode mode, const zz_pX& p);
+bool unpack_poly_zz_pX(zz_pX& p, const long d, const int nbits, const PackMode mode, const uint8_t* v, const size_t s);
+bool pack_vec_zz_p(uint8_t* v, const size_t s, const long l, const int nbits, const PackMode mode, const vec_zz_p& p);
+bool unpack_vec_zz_p(vec_zz_p& p, const long l, const int nbits, const PackMode mode, const uint8_t* v, const size_t s);
+bool pack_vec_UL(uint8_t* v, const size_t s, const long l, const int nbits, const vec_UL& p);
+bool unpack_vec_UL(vec_UL& p, const long l, const int nbits, const uint8_t* v, const size_t s);
+
+#endif // BLNS_SERIALIZE_PACKED_H

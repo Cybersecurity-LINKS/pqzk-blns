@@ -52,6 +52,11 @@ void HISIS1_optimized(std::vector<TernaryCoeffStructure>& R_goth, const HASH_STA
 void HISIS2(mat_zz_p& gamma, const HASH_STATE_t *state0);
 void HISIS3(vec_zz_pX& mu, const HASH_STATE_t *state0);
 void HISIS4(zz_pX& c, const HASH_STATE_t *state0);
+
+// Challenge encoding for the proofs (output of HCom4 / HISIS4)
+size_t  calc_ser_size_challenge();
+bool    pack_challenge(uint8_t* v, const zz_pX& c);
+bool    unpack_challenge(zz_pX& c, const uint8_t* v);
 void HM(vec_ZZ& m_i, const string& a_i);
 
 #endif

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "Hash.h"
+#include "serialize.h"
 
 
 //==============================================================================
@@ -1077,4 +1078,68 @@ void HM(vec_ZZ& m_i, const string& a_i)
     }
 
     // return m_i;
+}
+
+
+//==============================================================================
+// Challenge encoding, shared by Prove_Com/Verify_Com and Prove_ISIS/Verify_ISIS
+//
+// HCom4 and HISIS4 output c with c[0], c[i] in [0, xi0] for 1 <= i < d_hat/2,
+// c[d_hat-i] = -c[i] and c[d_hat/2] = 0, so only c[0..d_hat/2-1] are sent,
+// with NumBits(xi0) bits each (16 bytes for d_hat = 64, xi0 = 8).
+// The current zz_p modulus is used to rebuild c.
+//==============================================================================
+size_t calc_ser_size_challenge()
+{
+    return calc_ser_size_packed(d_hat/2, NumBits(xi0));
+}
+
+bool pack_challenge(uint8_t* v, const zz_pX& c)
+{
+    vec_UL half_c;
+    half_c.SetLength(d_hat/2);
+
+    for (long i = 0; i < d_hat/2; i++)
+    {
+        half_c[i] = rep(coeff(c, i));
+
+        if (half_c[i] > xi0)
+        {
+            return false;
+        }
+    }
+
+    return pack_vec_UL(v, calc_ser_size_challenge(), d_hat/2, NumBits(xi0), half_c);
+}
+
+bool unpack_challenge(zz_pX& c, const uint8_t* v)
+{
+    vec_UL half_c;
+
+    if (!unpack_vec_UL(half_c, d_hat/2, NumBits(xi0), v, calc_ser_size_challenge()))
+    {
+        return false;
+    }
+
+    clear(c);
+    c.SetLength(d_hat);
+
+    for (long i = 0; i < d_hat/2; i++)
+    {
+        // c ∈ C requires every sent coefficient in [0, xi0]
+        if (half_c[i] > xi0)
+        {
+            return false;
+        }
+
+        conv(c[i], (long)half_c[i]);
+
+        if (i > 0)
+        {
+            c[d_hat-i] = -c[i];
+        }
+    }
+
+    c.normalize();
+    return true;
 }

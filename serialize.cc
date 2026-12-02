@@ -668,3 +668,262 @@ void deserialize_minbits_vec_zz_p(vec_zz_p& p, const long l, const int nbits, co
     delete[] vf;
 }
 
+
+
+//==============================================================================
+// Bit-packed fixed-width encodings ("packed" functions).
+//
+// Coefficients are written back to back with exactly nbits bits each, with no
+// per-coefficient byte alignment; only the last byte may contain padding.
+//
+// Two modes are supported (the current zz_p modulus q is used):
+// - PACK_UNIFORM:  value in [0, q), stored as an unsigned nbits integer.
+//                  Decoding rejects values >= q.
+// - PACK_CENTERED: value centered in (-q/2, q/2], stored as an nbits
+//                  two's-complement integer. Encoding fails if the value does
+//                  not fit in [-2^(nbits-1), 2^(nbits-1)).
+//
+// Decoding also rejects non-zero padding bits, so every element has exactly one
+// valid encoding (no malleability of the serialized proof).
+//
+// All pack/unpack functions return true on success and false otherwise;
+// they require 1 <= nbits <= 56 and s == calc_ser_size_packed(count, nbits).
+//==============================================================================
+
+size_t calc_ser_size_packed(const long cnt, const int nbits) {
+    return (static_cast<size_t>(cnt) * static_cast<size_t>(nbits) + 7) / 8;
+}
+
+namespace {
+
+// Appends nbits-bit values to a byte array (little-endian bit order)
+struct BitWriter {
+    uint8_t* out;
+    uint64_t acc  = 0;
+    int      nacc = 0;
+
+    explicit BitWriter(uint8_t* o) : out(o) {}
+
+    // NOTE: nacc < 8 before the shift and nbits <= 56, so acc never overflows
+    void put(const uint64_t x, const int nbits) {
+        acc  |= x << nacc;
+        nacc += nbits;
+        while (nacc >= 8) {
+            *out++ = static_cast<uint8_t>(acc);
+            acc  >>= 8;
+            nacc  -= 8;
+        }
+    }
+
+    // Writes the last partial byte (padding bits are zero)
+    void flush() {
+        if (nacc > 0) {
+            *out++ = static_cast<uint8_t>(acc);
+            acc  = 0;
+            nacc = 0;
+        }
+    }
+};
+
+// Reads nbits-bit values from a byte array (little-endian bit order)
+struct BitReader {
+    const uint8_t* in;
+    uint64_t acc  = 0;
+    int      nacc = 0;
+
+    explicit BitReader(const uint8_t* i) : in(i) {}
+
+    uint64_t get(const int nbits) {
+        while (nacc < nbits) {
+            acc  |= static_cast<uint64_t>(*in++) << nacc;
+            nacc += 8;
+        }
+        const uint64_t x = acc & ((1ULL << nbits) - 1);
+        acc  >>= nbits;
+        nacc  -= nbits;
+        return x;
+    }
+
+    // True if the unread bits of the last byte (padding) are all zero
+    bool padding_is_zero() const {
+        return acc == 0;
+    }
+};
+
+// Checks nbits against the mode and the current modulus q
+bool packed_params_ok(const int nbits, const PackMode mode) {
+    if (nbits < 1 || nbits > 56) {
+        return false;
+    }
+    const long q = zz_p::modulus();
+    if (mode == PACK_UNIFORM) {
+        // every value in [0, q) must fit in nbits bits
+        return (static_cast<unsigned long>(q - 1) >> nbits) == 0;
+    }
+    // PACK_CENTERED: the range [-2^(nbits-1), 2^(nbits-1)) must lie strictly
+    // inside (-q/2, q/2], so that decoding is injective modulo q
+    return (1L << (nbits - 1)) <= (q - 1) / 2;
+}
+
+bool encode_coeff(uint64_t& out, const zz_p& a, const int nbits, const PackMode mode) {
+    long x = rep(a);
+    if (mode == PACK_CENTERED) {
+        const long q = zz_p::modulus();
+        if (x > q / 2) {
+            x -= q;
+        }
+        const long lim = 1L << (nbits - 1);
+        if (x < -lim || x >= lim) {
+            return false;
+        }
+    }
+    out = static_cast<uint64_t>(x) & ((1ULL << nbits) - 1);
+    return true;
+}
+
+bool decode_coeff(zz_p& a, const uint64_t x, const int nbits, const PackMode mode) {
+    if (mode == PACK_UNIFORM) {
+        if (x >= static_cast<uint64_t>(zz_p::modulus())) {
+            return false;
+        }
+        conv(a, static_cast<long>(x));
+        return true;
+    }
+    // PACK_CENTERED: sign extension of the nbits two's-complement value
+    const uint64_t sign = 1ULL << (nbits - 1);
+    const long v = (x & sign) ? static_cast<long>(x | ~((1ULL << nbits) - 1))
+                              : static_cast<long>(x);
+    conv(a, v);
+    return true;
+}
+
+} // namespace
+
+
+bool pack_vec_poly_zz_pX(uint8_t* v, const size_t s, const long n, const long d, const int nbits, const PackMode mode, const vec_zz_pX& p) {
+    if (!packed_params_ok(nbits, mode) || p.length() != n || s != calc_ser_size_packed(n * d, nbits)) {
+        return false;
+    }
+    BitWriter bw(v);
+    uint64_t x;
+    for (long i = 0; i < n; i++) {
+        if (deg(p[i]) >= d) {
+            return false;
+        }
+        for (long j = 0; j < d; j++) {
+            if (!encode_coeff(x, coeff(p[i], j), nbits, mode)) {
+                return false;
+            }
+            bw.put(x, nbits);
+        }
+    }
+    bw.flush();
+    return true;
+}
+
+bool unpack_vec_poly_zz_pX(vec_zz_pX& p, const long n, const long d, const int nbits, const PackMode mode, const uint8_t* v, const size_t s) {
+    if (!packed_params_ok(nbits, mode) || s != calc_ser_size_packed(n * d, nbits)) {
+        return false;
+    }
+    BitReader br(v);
+    p.SetLength(n);
+    for (long i = 0; i < n; i++) {
+        p[i].SetLength(d);
+        for (long j = 0; j < d; j++) {
+            if (!decode_coeff(p[i][j], br.get(nbits), nbits, mode)) {
+                return false;
+            }
+        }
+        p[i].normalize();
+    }
+    return br.padding_is_zero();
+}
+
+bool pack_poly_zz_pX(uint8_t* v, const size_t s, const long d, const int nbits, const PackMode mode, const zz_pX& p) {
+    if (!packed_params_ok(nbits, mode) || deg(p) >= d || s != calc_ser_size_packed(d, nbits)) {
+        return false;
+    }
+    BitWriter bw(v);
+    uint64_t x;
+    for (long j = 0; j < d; j++) {
+        if (!encode_coeff(x, coeff(p, j), nbits, mode)) {
+            return false;
+        }
+        bw.put(x, nbits);
+    }
+    bw.flush();
+    return true;
+}
+
+bool unpack_poly_zz_pX(zz_pX& p, const long d, const int nbits, const PackMode mode, const uint8_t* v, const size_t s) {
+    if (!packed_params_ok(nbits, mode) || s != calc_ser_size_packed(d, nbits)) {
+        return false;
+    }
+    BitReader br(v);
+    p.SetLength(d);
+    for (long j = 0; j < d; j++) {
+        if (!decode_coeff(p[j], br.get(nbits), nbits, mode)) {
+            return false;
+        }
+    }
+    p.normalize();
+    return br.padding_is_zero();
+}
+
+bool pack_vec_zz_p(uint8_t* v, const size_t s, const long l, const int nbits, const PackMode mode, const vec_zz_p& p) {
+    if (!packed_params_ok(nbits, mode) || p.length() != l || s != calc_ser_size_packed(l, nbits)) {
+        return false;
+    }
+    BitWriter bw(v);
+    uint64_t x;
+    for (long i = 0; i < l; i++) {
+        if (!encode_coeff(x, p[i], nbits, mode)) {
+            return false;
+        }
+        bw.put(x, nbits);
+    }
+    bw.flush();
+    return true;
+}
+
+bool unpack_vec_zz_p(vec_zz_p& p, const long l, const int nbits, const PackMode mode, const uint8_t* v, const size_t s) {
+    if (!packed_params_ok(nbits, mode) || s != calc_ser_size_packed(l, nbits)) {
+        return false;
+    }
+    BitReader br(v);
+    p.SetLength(l);
+    for (long i = 0; i < l; i++) {
+        if (!decode_coeff(p[i], br.get(nbits), nbits, mode)) {
+            return false;
+        }
+    }
+    return br.padding_is_zero();
+}
+
+// Small unsigned integers (e.g. challenge coefficients): each value must be < 2^nbits
+bool pack_vec_UL(uint8_t* v, const size_t s, const long l, const int nbits, const vec_UL& p) {
+    if (nbits < 1 || nbits > 56 || p.length() != l || s != calc_ser_size_packed(l, nbits)) {
+        return false;
+    }
+    BitWriter bw(v);
+    for (long i = 0; i < l; i++) {
+        if ((static_cast<uint64_t>(p[i]) >> nbits) != 0) {
+            return false;
+        }
+        bw.put(static_cast<uint64_t>(p[i]), nbits);
+    }
+    bw.flush();
+    return true;
+}
+
+bool unpack_vec_UL(vec_UL& p, const long l, const int nbits, const uint8_t* v, const size_t s) {
+    if (nbits < 1 || nbits > 56 || s != calc_ser_size_packed(l, nbits)) {
+        return false;
+    }
+    BitReader br(v);
+    p.SetLength(l);
+    for (long i = 0; i < l; i++) {
+        p[i] = static_cast<unsigned long>(br.get(nbits));
+    }
+    return br.padding_is_zero();
+}

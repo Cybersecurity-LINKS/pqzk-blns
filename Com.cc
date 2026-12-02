@@ -14,6 +14,49 @@
 
 #include "Com.h"
 
+
+//==============================================================================
+// Proof encoding helpers (shared by Prove_Com and Verify_Com)
+//
+// Proof layout (bit-packed, see pack_* functions in serialize.cc):
+//   valid | t_A | t_y | z_3 | t_g | h | t | f0 | c | z_1 | z_2
+//
+// - t_A, t_y, t_g, h, t, f0: uniform mod q1_hat, nbits = ceil(log2(q1_hat-1)) bits each
+// - z_1, z_2, z_3: centered, fixed width derived from the verifier norm bounds
+// - c: the challenge is sent instead of w (as in Dilithium / LNP22);
+//      the verifier recomputes w = A_1*z_1 + A_2*z_2 - c*t_A and checks c against the hash
+//==============================================================================
+
+// Squared L2 bounds checked by the verifier (step 20.1) and bit widths of the
+// centered encodings of z_1, z_2, z_3.
+// Since |z_i[j]| <= ||z_i||_2 <= floor(sqrt(B2_i)) < 2^(nbits_zi - 1),
+// every z_i accepted by the verifier fits in nbits_zi bits (two's complement).
+typedef struct
+{
+    ZZ      B2_1, B2_2, B2_3;
+    int     nbits_z1, nbits_z2, nbits_z3;
+} COM_Z_BOUNDS_t;
+
+static void Com_z_bounds(COM_Z_BOUNDS_t& zb, const ZZ& B_goth2, const ulong m1, const ulong m2)
+{
+    // s1_goth = alpha_1*nu0*B_goth
+    // s2_goth = alpha_2*nu0*sqrt(m2*d_hat)
+    // s3_goth = alpha_3*w_max(lambda0)*B_goth
+    // NOTE: all values are squared, to avoid sqrt and floating points
+    const ZZ  s1_goth2  = sqr(ZZ(alpha_1)  * ZZ(nu0))   * B_goth2;
+    const ZZ  s2_goth2  = sqr(ZZ(alpha_2)  * ZZ(nu0))   * ( m2 * ZZ(d_hat) );
+    const ZZ  s3_goth2  = sqr(ZZ(alpha_3)) * ZZ(w_max2) * B_goth2;
+
+    zb.B2_1 = s1_goth2 * ( 2*m1*ZZ(d_hat) );
+    zb.B2_2 = s2_goth2 * ( 2*m2*ZZ(d_hat) );
+    zb.B2_3 = RoundToZZ( sqr(RR(1.7)) * conv<RR>(s3_goth2) * RR(256) );
+    // NOTE:  B2_3 is a floating point (due to 1.7 factor), rounded to nearest integer
+
+    zb.nbits_z1 = NumBits(SqrRoot(zb.B2_1)) + 1;
+    zb.nbits_z2 = NumBits(SqrRoot(zb.B2_2)) + 1;
+    zb.nbits_z3 = NumBits(SqrRoot(zb.B2_3)) + 1;
+}
+
 long  idx_Com; // Global variable, for benchmarking purposes
 
 
@@ -121,7 +164,7 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
     HASH_STATE_t       *state0, *state;
     size_t              len_idx_hid, len_u0, len_B_goth2, max_len;
     size_t              len_t_A, len_t_y, len_t_g, len_w, len_z_3, len_h;
-    size_t              len_t, len_f0, len_z_1, len_z_2, len_valid, len_Pi;
+    size_t              len_t, len_f0, len_z_1, len_z_2, len_valid, len_Pi, len_c;
     uint8_t            *buffer, *Pi_bytes0, *Pi_bytes;
     vector<size_t>      lengths;
     PROOF_C_t           Pi;
@@ -217,21 +260,26 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
          
     delete[] buffer;
 
-    // Compute the number of bytes for each component of the proof Pi
-    len_valid = 1;                                                  // uint8     - 1 byte
-    len_t_A = calc_ser_size_vec_poly_minbyte(n, d_hat, nbits);      // vec_zz_pX
-    len_t_y = calc_ser_size_vec_poly_minbyte(n256, d_hat, nbits);   // vec_zz_pX 
-    len_t_g = calc_ser_size_vec_poly_minbyte(tau_Com, d_hat, nbits);// vec_zz_pX
-    len_w   = calc_ser_size_vec_poly_minbyte(n, d_hat, nbits);      // vec_zz_pX
-    len_z_3 = calc_ser_size_vec_zz_p_minbyte(256, nbits);           // vec_zz_p     
-    len_h   = calc_ser_size_vec_poly_minbyte(tau_Com, d_hat, nbits);// vec_zz_pX
-    len_t   = calc_ser_size_poly_minbyte(d_hat, nbits);             // zz_pX    
-    len_f0  = calc_ser_size_poly_minbyte(d_hat, nbits);             // zz_pX        
-    len_z_1 = calc_ser_size_vec_poly_minbyte(m1, d_hat, nbits);     // vec_zz_pX
-    len_z_2 = calc_ser_size_vec_poly_minbyte(m2, d_hat, nbits);     // vec_zz_pX
+    // Norm bounds of the verifier and bit widths of z_1, z_2, z_3
+    COM_Z_BOUNDS_t zb;
+    Com_z_bounds(zb, B_goth2, m1, m2);
 
-    len_Pi =    len_valid + len_t_A + len_t_y + len_t_g + len_w +
-                len_z_3 + len_h + len_t + len_f0 + len_z_1 + len_z_2;
+    // Compute the number of bytes for each component of the proof Pi (bit-packed)
+    len_valid = 1;                                                  // uint8     - 1 byte
+    len_t_A = calc_ser_size_packed(n * d_hat, nbits);               // vec_zz_pX
+    len_t_y = calc_ser_size_packed(n256 * d_hat, nbits);            // vec_zz_pX
+    len_t_g = calc_ser_size_packed(tau_Com * d_hat, nbits);         // vec_zz_pX
+    len_w   = calc_ser_size_packed(n * d_hat, nbits);               // vec_zz_pX, hashed but NOT sent
+    len_z_3 = calc_ser_size_packed(256, zb.nbits_z3);               // vec_zz_p,  centered
+    len_h   = calc_ser_size_packed(tau_Com * d_hat, nbits);         // vec_zz_pX
+    len_t   = calc_ser_size_packed(d_hat, nbits);                   // zz_pX
+    len_f0  = calc_ser_size_packed(d_hat, nbits);                   // zz_pX
+    len_c   = calc_ser_size_challenge();                            // challenge c, sent instead of w
+    len_z_1 = calc_ser_size_packed(m1 * d_hat, zb.nbits_z1);        // vec_zz_pX, centered
+    len_z_2 = calc_ser_size_packed(m2 * d_hat, zb.nbits_z2);        // vec_zz_pX, centered
+
+    len_Pi =    len_valid + len_t_A + len_t_y + len_t_g +
+                len_z_3 + len_h + len_t + len_f0 + len_c + len_z_1 + len_z_2;
     // cout << "  Size Pi:  " << len_Pi << " Bytes" << endl; 
     
     #ifdef VERBOSE
@@ -301,10 +349,16 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
         Pi_bytes += len_valid;
 
         // Serialize (t_A, t_y) in the proof Pi and Hash a_1 ← (t_A, t_y)
-        serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_t_A, n, d_hat, nbits, Pi.t_A);
+        if (!pack_vec_poly_zz_pX(Pi_bytes, len_t_A, n, d_hat, nbits, PACK_UNIFORM, Pi.t_A))
+        {
+            throw std::logic_error("Prove_Com: cannot serialize t_A");
+        }
         Hash_Update(state, Pi_bytes, len_t_A);
         Pi_bytes += len_t_A;
-        serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_t_y, n256, d_hat, nbits, Pi.t_y);
+        if (!pack_vec_poly_zz_pX(Pi_bytes, len_t_y, n256, d_hat, nbits, PACK_UNIFORM, Pi.t_y))
+        {
+            throw std::logic_error("Prove_Com: cannot serialize t_y");
+        }
         Hash_Update(state, Pi_bytes, len_t_y);
         Pi_bytes += len_t_y;
 
@@ -334,6 +388,14 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
         // 19. b3 ← Rej (z_3, R_goth * s, s3_goth, M_3),    b3 ∈ {0, 1}
         b3 = Rej_v_zzp(Pi.z_3, coeffs_R_goth_mult_s1, q1_hat, s3_goth, M_3);
 
+        // Extra abort (as in LNP22): z_3 is output only if ||z_3||^2 <= B_goth_3^2,
+        // i.e. only if the verifier norm check passes. This also guarantees that
+        // z_3 fits in its fixed-width encoding (nbits_z3 bits per coefficient).
+        if ((b3 == 1) && (Norm2m(Pi.z_3, q1_hat) > zb.B2_3))
+        {
+            b3 = 0;
+        }
+
     } // End of while loop (row 8)
 
 
@@ -359,10 +421,20 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
 
     
     // 22. a2 ← (z_3, t_g)
-    serialize_minbyte_vec_zz_p(Pi_bytes, len_z_3, 256, nbits, Pi.z_3);
+    if (b3 == 1)
+    {
+        if (!pack_vec_zz_p(Pi_bytes, len_z_3, 256, zb.nbits_z3, PACK_CENTERED, Pi.z_3))
+        {
+            throw std::logic_error("Prove_Com: z_3 does not fit in its encoding");
+        }
+    }
+    // NOTE: if b3 == 0 (idx reached N1) the proof is invalid and z_3 is not serialized
     Hash_Update(state, Pi_bytes, len_z_3);
     Pi_bytes += len_z_3;
-    serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_t_g, tau_Com, d_hat, nbits, Pi.t_g);
+    if (!pack_vec_poly_zz_pX(Pi_bytes, len_t_g, tau_Com, d_hat, nbits, PACK_UNIFORM, Pi.t_g))
+    {
+        throw std::logic_error("Prove_Com: cannot serialize t_g");
+    }
     Hash_Update(state, Pi_bytes, len_t_g);
     Pi_bytes += len_t_g;
 
@@ -474,7 +546,10 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
     }
 
     // 27. a3 ← h,   a3 ∈ R^^(tau)_(q_hat)
-    serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_h, tau_Com, d_hat, nbits, Pi.h);
+    if (!pack_vec_poly_zz_pX(Pi_bytes, len_h, tau_Com, d_hat, nbits, PACK_UNIFORM, Pi.h))
+    {
+        throw std::logic_error("Prove_Com: cannot serialize h");
+    }
     Hash_Update(state, Pi_bytes, len_h);
     Pi_bytes += len_h;
 
@@ -602,6 +677,9 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
     state0 = Hash_Copy(state);
 
 
+    // w is hashed but not sent in the proof: it is serialized in a separate buffer
+    vector<uint8_t> w_bytes(len_w);
+
     // 32. while (rst == 0 ∧ idx < N) do
     while((rst == 0) && (idx < N1))
     {
@@ -723,13 +801,22 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
         // NOTE: D2_y = (D2_2_1 * y_1) was already computed in row 37 (1st addend of f1)
 
         // 40. a4 ← (t, w, f0)
-        serialize_minbyte_poly_zz_pX(Pi_bytes, len_t, d_hat, nbits, Pi.t);
+        // NOTE: t and f0 are written in the proof, w only in w_bytes (hashed, not sent)
+        if (!pack_poly_zz_pX(Pi_bytes, len_t, d_hat, nbits, PACK_UNIFORM, Pi.t))
+        {
+            throw std::logic_error("Prove_Com: cannot serialize t");
+        }
         Hash_Update(state, Pi_bytes, len_t);
         Pi_bytes += len_t;
-        serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_w, n, d_hat, nbits, Pi.w);
-        Hash_Update(state, Pi_bytes, len_w);
-        Pi_bytes += len_w;
-        serialize_minbyte_poly_zz_pX(Pi_bytes, len_f0, d_hat, nbits, Pi.f0);
+        if (!pack_vec_poly_zz_pX(w_bytes.data(), len_w, n, d_hat, nbits, PACK_UNIFORM, Pi.w))
+        {
+            throw std::logic_error("Prove_Com: cannot serialize w");
+        }
+        Hash_Update(state, w_bytes.data(), len_w);
+        if (!pack_poly_zz_pX(Pi_bytes, len_f0, d_hat, nbits, PACK_UNIFORM, Pi.f0))
+        {
+            throw std::logic_error("Prove_Com: cannot serialize f0");
+        }
         Hash_Update(state, Pi_bytes, len_f0);
         Pi_bytes += len_f0;
 
@@ -773,6 +860,13 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
         
         // 45. rst ← b1*b2
         rst = b1*b2;
+
+        // Extra abort (as in LNP22): output (z_1, z_2) only if the verifier norm
+        // checks pass. This also guarantees that z_1, z_2 fit in their fixed-width encodings.
+        if ((rst == 1) && ((Norm2Xm(Pi.z_1, d_hat, q1_hat) > zb.B2_1) || (Norm2Xm(Pi.z_2, d_hat, q1_hat) > zb.B2_2)))
+        {
+            rst = 0;
+        }
     
     } // End of while loop (row 32)
 
@@ -782,13 +876,25 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
     // 46. if rst = 1 then
     if (rst == 1)
     {
-        // 47. π ← (t_A, t_y, z_3, t_g, h, t, w, f0, z_1, z_2)
-        // NOTE:   (t_A, t_y, z_3, t_g, h, t, w, f0) already serialized in Pi_bytes
+        // 47. π ← (t_A, t_y, z_3, t_g, h, t, f0, c, z_1, z_2)
+        // NOTE:   (t_A, t_y, z_3, t_g, h, t, f0) already serialized in Pi_bytes
+        // NOTE:   c is sent instead of w, which the verifier recomputes as A_1*z_1 + A_2*z_2 - c*t_A
 
-        // Serialize (z_1, z_2) in bytes at the end of the proof Pi
-        serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_z_1, m1, d_hat, nbits, Pi.z_1);
+        // Serialize (c, z_1, z_2) in bytes at the end of the proof Pi
+        if (!pack_challenge(Pi_bytes, c))
+        {
+            throw std::logic_error("Prove_Com: cannot serialize c");
+        }
+        Pi_bytes += len_c;
+        if (!pack_vec_poly_zz_pX(Pi_bytes, len_z_1, m1, d_hat, zb.nbits_z1, PACK_CENTERED, Pi.z_1))
+        {
+            throw std::logic_error("Prove_Com: z_1 does not fit in its encoding");
+        }
         Pi_bytes += len_z_1;
-        serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_z_2, m2, d_hat, nbits, Pi.z_2);
+        if (!pack_vec_poly_zz_pX(Pi_bytes, len_z_2, m2, d_hat, zb.nbits_z2, PACK_CENTERED, Pi.z_2))
+        {
+            throw std::logic_error("Prove_Com: z_2 does not fit in its encoding");
+        }
         // Pi_bytes += len_z_2;
         
         // NOTE: additional flag, to identify a valid proof Pi
@@ -833,7 +939,7 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
     Mat<zz_pX>          B, D2_2_1;
     vec_zz_pX           u, t_B, mu, z, tmp_vec, tmp_vec2, r_j, p_j;
     vec_zz_pX           d_1, acc_vec, sigma_z_1;
-    zz_pX               c, acc, sum, d_0, sum_sigma_e_u;
+    zz_pX               c, c_hash, acc, sum, d_0, sum_sigma_e_u;
     Mat<zz_pX>          e_, e_prime;
     Mat<zz_pX>          sigma_r_, sigma_p_, sigma_e_, sigma_e_prime_;
     mat_zz_p            R_goth, gamma;
@@ -843,7 +949,7 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
     HASH_STATE_t*       state;
     size_t              len_idx_hid, len_u0, len_B_goth2, max_len;
     size_t              len_t_A, len_t_y, len_t_g, len_w, len_z_3, len_h;
-    size_t              len_t, len_f0, len_z_1, len_z_2, len_valid, len_in; //len_Pi;
+    size_t              len_t, len_f0, len_z_1, len_z_2, len_valid, len_in, len_c; //len_Pi;
     uint8_t            *buffer, *Pi_bytes;
     vector<size_t>      lengths;
     PROOF_C_t           Pi;
@@ -858,15 +964,13 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
     const ulong         m1_n256_tau = 2*m1 + 2*(n256 + tau_Com);
     const int           nbits       = ceil(log2(conv<double>(q1_hat-1)));
 
-    // Initialise the "goth" constants
-    // NOTE: all values are squared, to avoid sqrt and floating points
-    const ZZ  s1_goth2  = sqr(ZZ(alpha_1)  * ZZ(nu0))   * B_goth2;
-    const ZZ  s2_goth2  = sqr(ZZ(alpha_2)  * ZZ(nu0))   * ( m2 * ZZ(d_hat) );
-    const ZZ  s3_goth2  = sqr(ZZ(alpha_3)) * ZZ(w_max2) * B_goth2;
-    const ZZ  B_goth2_1 = s1_goth2 * ( 2*m1*ZZ(d_hat) );
-    const ZZ  B_goth2_2 = s2_goth2 * ( 2*m2*ZZ(d_hat) );
-    const ZZ  B_goth2_3 = RoundToZZ( sqr(RR(1.7)) * conv<RR>(s3_goth2) * RR(256) );
-    // NOTE:  B_goth2_3 is a floating point (due to 1.7 factor), rounded to nearest integer
+    // Squared norm bounds B_goth_i^2 on z_1, z_2, z_3 and bit widths of their encodings
+    // NOTE: computed by Com_z_bounds, shared with the prover
+    COM_Z_BOUNDS_t zb;
+    Com_z_bounds(zb, B_goth2, m1, m2);
+    const ZZ& B_goth2_1 = zb.B2_1;
+    const ZZ& B_goth2_2 = zb.B2_2;
+    const ZZ& B_goth2_3 = zb.B2_3;
 
 
     // 1. Retrieve from crs_Com
@@ -911,21 +1015,19 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
 
     // 4. (t_A, t_y, z_3, t_g, h, t, w, f0, z_1, z_2) ← π
 
-    // Compute the number of bytes for each component of the proof Pi
+    // Compute the number of bytes for each component of the proof Pi (bit-packed, same layout as Prove_Com)
     len_valid = 1;                                                  // uint8     - 1 byte
-    len_t_A = calc_ser_size_vec_poly_minbyte(n, d_hat, nbits);      // vec_zz_pX
-    len_t_y = calc_ser_size_vec_poly_minbyte(n256, d_hat, nbits);   // vec_zz_pX 
-    len_t_g = calc_ser_size_vec_poly_minbyte(tau_Com, d_hat, nbits);// vec_zz_pX
-    len_w   = calc_ser_size_vec_poly_minbyte(n, d_hat, nbits);      // vec_zz_pX
-    len_z_3 = calc_ser_size_vec_zz_p_minbyte(256, nbits);           // vec_zz_p     
-    len_h   = calc_ser_size_vec_poly_minbyte(tau_Com, d_hat, nbits);// vec_zz_pX
-    len_t   = calc_ser_size_poly_minbyte(d_hat, nbits);             // zz_pX    
-    len_f0  = calc_ser_size_poly_minbyte(d_hat, nbits);             // zz_pX        
-    len_z_1 = calc_ser_size_vec_poly_minbyte(m1, d_hat, nbits);     // vec_zz_pX
-    len_z_2 = calc_ser_size_vec_poly_minbyte(m2, d_hat, nbits);     // vec_zz_pX
-
-    // len_Pi =    len_valid + len_t_A + len_t_y + len_t_g + len_w + len_z_3 + len_h + len_t + len_f0 + len_z_1 + len_z_2;
-    // cout << "  Size Pi:  " << len_Pi << " Bytes" << endl; 
+    len_t_A = calc_ser_size_packed(n * d_hat, nbits);               // vec_zz_pX
+    len_t_y = calc_ser_size_packed(n256 * d_hat, nbits);            // vec_zz_pX
+    len_t_g = calc_ser_size_packed(tau_Com * d_hat, nbits);         // vec_zz_pX
+    len_w   = calc_ser_size_packed(n * d_hat, nbits);               // vec_zz_pX, recomputed (NOT in Pi)
+    len_z_3 = calc_ser_size_packed(256, zb.nbits_z3);               // vec_zz_p,  centered
+    len_h   = calc_ser_size_packed(tau_Com * d_hat, nbits);         // vec_zz_pX
+    len_t   = calc_ser_size_packed(d_hat, nbits);                   // zz_pX
+    len_f0  = calc_ser_size_packed(d_hat, nbits);                   // zz_pX
+    len_c   = calc_ser_size_challenge();                            // challenge c
+    len_z_1 = calc_ser_size_packed(m1 * d_hat, zb.nbits_z1);        // vec_zz_pX, centered
+    len_z_2 = calc_ser_size_packed(m2 * d_hat, zb.nbits_z2);        // vec_zz_pX, centered
 
     // Deserialize the proof Pi
     Pi_bytes = *Pi_ptr;
@@ -939,26 +1041,36 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
         return 0;
     }
     
-    deserialize_minbyte_vec_poly_zz_pX(Pi.t_A, n, d_hat, nbits, Pi_bytes, len_t_A);
+    // NOTE: every decoder rejects non-canonical encodings (values >= q1_hat,
+    //       c coefficients > xi0, non-zero padding bits)
+    bool decoded = true;
+    decoded = decoded && unpack_vec_poly_zz_pX(Pi.t_A, n, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_t_A);
     Pi_bytes += len_t_A;
-    deserialize_minbyte_vec_poly_zz_pX(Pi.t_y, n256, d_hat, nbits, Pi_bytes, len_t_y);
+    decoded = decoded && unpack_vec_poly_zz_pX(Pi.t_y, n256, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_t_y);
     Pi_bytes += len_t_y;
-    deserialize_minbyte_vec_zz_p(Pi.z_3, 256, nbits, Pi_bytes, len_z_3);
+    decoded = decoded && unpack_vec_zz_p(Pi.z_3, 256, zb.nbits_z3, PACK_CENTERED, Pi_bytes, len_z_3);
     Pi_bytes += len_z_3;
-    deserialize_minbyte_vec_poly_zz_pX(Pi.t_g, tau_Com, d_hat, nbits, Pi_bytes, len_t_g);
+    decoded = decoded && unpack_vec_poly_zz_pX(Pi.t_g, tau_Com, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_t_g);
     Pi_bytes += len_t_g;
-    deserialize_minbyte_vec_poly_zz_pX(Pi.h, tau_Com, d_hat, nbits, Pi_bytes, len_h);
+    decoded = decoded && unpack_vec_poly_zz_pX(Pi.h, tau_Com, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_h);
     Pi_bytes += len_h;
-    deserialize_minbyte_poly_zz_pX(Pi.t, d_hat, nbits, Pi_bytes, len_t);
+    decoded = decoded && unpack_poly_zz_pX(Pi.t, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_t);
     Pi_bytes += len_t;
-    deserialize_minbyte_vec_poly_zz_pX(Pi.w, n, d_hat, nbits, Pi_bytes, len_w);
-    Pi_bytes += len_w;
-    deserialize_minbyte_poly_zz_pX(Pi.f0, d_hat, nbits, Pi_bytes, len_f0);
+    decoded = decoded && unpack_poly_zz_pX(Pi.f0, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_f0);
     Pi_bytes += len_f0;
-    deserialize_minbyte_vec_poly_zz_pX(Pi.z_1, m1, d_hat, nbits, Pi_bytes, len_z_1);
+    decoded = decoded && unpack_challenge(c, Pi_bytes);
+    Pi_bytes += len_c;
+    decoded = decoded && unpack_vec_poly_zz_pX(Pi.z_1, m1, d_hat, zb.nbits_z1, PACK_CENTERED, Pi_bytes, len_z_1);
     Pi_bytes += len_z_1;
-    deserialize_minbyte_vec_poly_zz_pX(Pi.z_2, m2, d_hat, nbits, Pi_bytes, len_z_2);
+    decoded = decoded && unpack_vec_poly_zz_pX(Pi.z_2, m2, d_hat, zb.nbits_z2, PACK_CENTERED, Pi_bytes, len_z_2);
     // Pi_bytes += len_z_2;
+
+    if (!decoded)
+    {
+        cout << "ERROR! Pi is not correctly encoded" << endl;
+        delete  state;
+        return 0;
+    }
 
     
     // 5. a1 ← (t_A, t_y) 
@@ -990,13 +1102,40 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
     HCom3(mu, state);
 
     // 13. c ← H(crs, x, a1, a2, a3, a4, 4),   c ∈ C ⊂ R^_(q_hat)
-    len_in = len_t + len_w + len_f0;
-    Hash_Update(state, Pi_bytes, len_in);
-    // Pi_bytes += len_in;
-    HCom4(c, state);
+    // NOTE: w is not in the proof. It is recomputed from the received challenge c as
+    //           w = A_1*z_1 + A_2*z_2 - c*t_A
+    //       and c is accepted only if c == H(..., (t, w, f0), 4).
+    //       This replaces the third condition A_1*z_1 + A_2*z_2 == w + c*t_A (20.3).
+    Pi.w.SetLength(n);
 
-    // Free the Hash state and the vector with serialized proof Pi
+    for(i=0; i<n; i++)
+    {
+        Pi.w[i] = poly_mult_hat(crs[0][i], Pi.z_1) + poly_mult_hat(crs[1][i], Pi.z_2) - ModPhi_hat_q( c * Pi.t_A[i] );
+    }
+
+    vector<uint8_t> w_bytes(len_w);
+
+    if (!pack_vec_poly_zz_pX(w_bytes.data(), len_w, n, d_hat, nbits, PACK_UNIFORM, Pi.w))
+    {
+        cout << "ERROR! Cannot serialize w" << endl;
+        delete  state;
+        return 0;
+    }
+
+    // a4 ← (t, w, f0):  t and f0 are contiguous in Pi_bytes, w is in w_bytes
+    Hash_Update(state, Pi_bytes, len_t);
+    Hash_Update(state, w_bytes.data(), len_w);
+    Hash_Update(state, Pi_bytes + len_t, len_f0);
+    HCom4(c_hash, state);
+
+    // Free the Hash state
     delete  state;
+
+    if (c_hash != c)
+    {
+        cout << "Challenge check failed!" << endl;
+        return 0;
+    }
     // delete[] (*Pi_ptr);
 
 
@@ -1297,25 +1436,9 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
     }
 
 
-    // 20.3 Third condition: A_1*z_1 + A_2*z_2 == w + c*t_A 
-    // NOTE: equations in R^^(n)_(q_hat)    
-    tmp_vec.SetLength(n);
-    tmp_vec2.SetLength(n);
-    
-    for(i=0; i<n; i++)
-    {
-        // A_1*z_1 + A_2*z_2
-        tmp_vec[i] = poly_mult_hat(crs[0][i], Pi.z_1) + poly_mult_hat(crs[1][i], Pi.z_2);
-
-        // w + c*t_A 
-        tmp_vec2[i] = Pi.w[i] + ModPhi_hat_q( c * Pi.t_A[i] );
-    }
-
-    if (tmp_vec != tmp_vec2)
-    {
-        cout << "Third condition failed!" << endl; 
-        return 0;
-    }
+    // 20.3 Third condition: A_1*z_1 + A_2*z_2 == w + c*t_A
+    // NOTE: implied by the challenge check in step 13, since w is defined there
+    //       as A_1*z_1 + A_2*z_2 - c*t_A and c == H(..., w, ...) was verified
 
 
     // 20.4 Fourth condition: σ(z_1)^T*D2_2_1*z_1 + c*d_1^T*z + c^2*d_0 − (c*t − b^T*z_2) == f0 
