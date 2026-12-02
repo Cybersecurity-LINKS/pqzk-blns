@@ -105,10 +105,9 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
 
     ulong               i, j, k, idx;
     long                rst, b1, b2, b3;
-    Mat<zz_pX>          B;
     vec_zz_pX           u, g;
-    vec_zz_pX           mu, minus_B_y2, G_hat;
-    vec_zz_pX           d_1, sigma_s_1, sigma_y_1;
+    vec_zz_pX           mu, G_hat;
+    vec_zz_pX           F_mu, L_mu, v_y2, sigma_s_1, sigma_y_1;
     vec_zz_pX           s_1, s_2, y_1, y_2, y_3;
     vec_zz_pX           c_s1, c_s2;
     zz_pX               c, h_part3, delta, f1, d1_y, b_s2, prod_poly, scratch_poly;
@@ -135,7 +134,6 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
     const ulong         m2          = m2_Com;                                       // m_2 for Π^Com_NIZK
     const ulong         d_d_hat     = (d0/d_hat);
     const ulong         n256        = (256/d_hat);
-    const ulong         m1_n256_tau = 2*m1 + 2*(n256 + tau_Com);
     #ifdef VERBOSE
     const int           nbits0      = ceil(log2(conv<double>(q0-1)));
     #endif
@@ -489,23 +487,13 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
     // 28. μ ← H(crs, x, a1, a2, a3, 3),   μ ∈ R^^(tau)_(q_hat)        
     HCom3(mu, &state);
 
-    // 29. B   ← [B_y; B_g],   B ∈ R^^((256/d_hat + tau) x m2)_(q_hat)
-    B.SetDims((n256 + tau_Com), m2);
-    
-    for(i=0; i<n256; i++) 
-    {
-        B[i]   = crs[2][i];
-    }
-
-    for(i=n256; i<(n256 + tau_Com); i++) 
-    {
-        B[i]   = crs[3][i-n256];
-    }
+    // 29. B ← [B_y; B_g],   B ∈ R^^((256/d_hat + tau) x m2)_(q_hat)
+    // NOTE: B = [crs[2]; crs[3]] is not built explicitly, it is only used in v_y2 (row 31).
 
 
-    // 30. Definition of D_2_(2,1) ∈ R^^(m1 x m1)_(q_hat) 
-    // NOTE: D_2_(2,1) = δ·I_m1 is diagonal, with δ = Σ_i μ_i·gamma[i][256+d0] on the diagonal.
-    //       Only δ is stored, since (D_2_(2,1)·v)[k] = δ·v[k] (as delta_1 in Prove_ISIS).
+    // 30. Definition of D_2 ∈ R^^(m1 x m1)_(q_hat) 
+    // NOTE: D_2 = δ·I_m1 is diagonal, with δ = Σ_i μ_i·gamma[i][256+d0] on the diagonal.
+    //       Only δ is stored, since (D_2·v)[k] = δ·v[k] (as delta_1 in Prove_ISIS).
     clear(delta);
             
     for(i=0; i<tau_Com; i++)
@@ -514,45 +502,79 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
     }
 
 
-    // 31. Construction of d_1 ∈ R^^(2*m1+2(256/d_hat+τ))_(q_hat)
-    d_1.SetLength(m1_n256_tau);
+    // 31. d_1 ∈ R^^(2*m1+2(256/d_hat+τ))_(q_hat) is not built explicitly.
+    //     Its only non-zero entries are
+    //         1st entry (m1 polynomials):           F_mu = Σ_i μ_i·F_i
+    //         3rd entry (256/d_hat polynomials):    L_mu = Σ_i μ_i·L_i
+    //         4th entry (tau_Com polynomials):      μ
+    //     (2nd and 5th entries are zero), with F_i, L_i already computed for h.
+    //
+    //     d_1 multiplies y = (y_1; σ(y_1); −B*y_2; σ(−B*y_2)) in f1 (row 37), so
+    //         d_1^T*y = F_mu^T*y_1 + [L_mu; μ]^T*(−B*y_2) = F_mu^T*y_1 + v_y2^T*y_2,   with
+    //         v_y2 = −B^T*[L_mu; μ] = −( B_y^T*L_mu + B_g^T*μ ) ∈ R^^(m2)_(q_hat)
+    //     v_y2 does not depend on y_2, so it is computed once here and −B*y_2 is never
+    //     computed inside the rejection loop.
+    F_mu.SetLength(m1);
+    L_mu.SetLength(n256);
 
-    for(i=0; i<m1_n256_tau; i++)
+    for(k=0; k<m1; k++)
     {
-        clear(d_1[i]);
+        mul(F_mu[k], mu[0], F_hat[0][k]);
     }
 
-    // 1st entry of d_1 (m1 polynomials):  Σ_i μ_i·F_i
-    // NOTE: F_i = Σ_j gamma[i][j]·σ(r_j) + Σ_j gamma[i][256+j]·σ(p_j), already computed for h
-    for(i=0; i<tau_Com; i++)
+    for(k=0; k<n256; k++)
     {
-        for(k=0; k<m1; k++)        
-        {
-            d_1[k] += ModPhi_hat_q( mu[i] * F_hat[i][k] ); 
-        }               
+        mul(L_mu[k], mu[0], L_hat[0][k]);
     }
 
-    // NOTE: skip 2nd entry of d_1 (m1 zeros)
-
-    // 3rd entry of d_1 (256/d_hat polynomials):  Σ_i μ_i·L_i
-    // NOTE: L_i = Σ_j gamma[i][j]·σ(e_j), already computed for h
-    for(i=0; i<tau_Com; i++)
+    for(i=1; i<tau_Com; i++)
     {
-        for(k=0; k<n256; k++)        
+        for(k=0; k<m1; k++)
         {
-            d_1[(2*m1)+k] += ModPhi_hat_q( mu[i] * L_hat[i][k] );             
+            mul(prod_poly, mu[i], F_hat[i][k]);
+            add(F_mu[k], F_mu[k], prod_poly);
         }
-    } 
-    
-    // 4th entry of d_1 (tau_Com polynomials)    
-    k = 0;
 
-    for(i=(2*m1 + n256); i<(2*m1 + n256 + tau_Com); i++) 
-    {
-        d_1[i] = mu[k];
-        k++;    
+        for(k=0; k<n256; k++)
+        {
+            mul(prod_poly, mu[i], L_hat[i][k]);
+            add(L_mu[k], L_mu[k], prod_poly);
+        }
     }
-    // NOTE: skip 5th entry of d_1 (256/d_hat + tau_Com zeros)
+
+    // NOTE: sums of products of reduced polynomials (degree < 2*d_hat), reduced only once
+    for(k=0; k<m1; k++)
+    {
+        ModPhi_hat_q_inplace(F_mu[k]);
+    }
+
+    for(k=0; k<n256; k++)
+    {
+        ModPhi_hat_q_inplace(L_mu[k]);
+    }
+
+    // v_y2[j] = −( Σ_k L_mu[k]·B_y[k][j] + Σ_i μ_i·B_g[i][j] ),   B_y = crs[2], B_g = crs[3]
+    v_y2.SetLength(m2);
+
+    for(j=0; j<m2; j++)
+    {
+        clear(v_y2[j]);
+
+        for(k=0; k<n256; k++)
+        {
+            mul(prod_poly, L_mu[k], crs[2][k][j]);
+            add(v_y2[j], v_y2[j], prod_poly);
+        }
+
+        for(i=0; i<tau_Com; i++)
+        {
+            mul(prod_poly, mu[i], crs[3][i][j]);
+            add(v_y2[j], v_y2[j], prod_poly);
+        }
+
+        ModPhi_hat_q_inplace(v_y2[j]);
+        NTL::negate(v_y2[j], v_y2[j]);
+    }
 
 
     // NOTE: save the pointer to the bytes already written in Pi, i.e. (t_A, t_y, z_3, t_g, h)
@@ -563,8 +585,6 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
 
     // NOTE: b^T*s_2 (1st addend of t, row 38) does not depend on y, computed once
     poly_mult_hat_opt_to(b_s2, crs[4][0], s_2, scratch_poly);
-
-    minus_B_y2.SetLength(n256 + tau_Com);
 
 
     // 32. while (rst == 0 ∧ idx < N) do
@@ -599,15 +619,9 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
 
 
         // 35. y ← (y1; σ(y1); −B*y2; σ(-B*y2)),     y ∈ R^^(2*m1 + 2*(256/d_hat + tau))_(q_hat)
-        // NOTE: y is not built explicitly. Only y_1, σ(y_1) and −B*y2 are needed:
-        //       the entries of d_1 that multiply σ(y_1) and σ(−B*y2) are zero (2nd and 5th entries of d_1)
+        // NOTE: y is not built explicitly. Only y_1 and σ(y_1) are needed: the contribution
+        //       of −B*y2 to d_1^T*y is v_y2^T*y_2, with v_y2 precomputed (row 31).
         sigma_map(sigma_y_1, y_1, d_hat);
-
-        for(i=0; i<(n256 + tau_Com); i++)
-        {
-            poly_mult_hat_opt_to(minus_B_y2[i], B[i], y_2, scratch_poly);
-            NTL::negate(minus_B_y2[i], minus_B_y2[i]);
-        }
 
 
         // 36. w = A1*y1 + A2*y2,  w ∈ R^^(n)_(q_hat)
@@ -623,28 +637,18 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
 
                         
         // 37. Definition of f1 ∈ R^_(q_hat)
-        //     f1 = σ(s_1)^T*D2_2_1*y_1 + σ(y_1)^T*D2_2_1*s_1 + d_1^T*y
-        //        = δ*(σ(s_1)^T*y_1 + σ(y_1)^T*s_1) + Σ_k d_1[k]*y_1[k] + Σ_k d_1[2*m1+k]*(−B*y2)[k]
+        //     f1 = σ(s_1)^T*D_2*y_1 + σ(y_1)^T*D_2*s_1 + d_1^T*y
+        //        = δ*(σ(s_1)^T*y_1 + σ(y_1)^T*s_1) + F_mu^T*y_1 + v_y2^T*y_2
         // 1st and 2nd addends of f1
         poly_mult_hat_opt_to(f1, sigma_s_1, y_1, scratch_poly);
         poly_mult_hat_opt_to(prod_poly, sigma_y_1, s_1, scratch_poly);
         add(f1, f1, prod_poly);
         mul(f1, f1, delta);
 
-        // 3rd addend of f1, d_1^T*y on the non-zero entries of d_1 (1st, 3rd and 4th entries)
-        clear(d1_y);
-
-        for(k=0; k<m1; k++)
-        {
-            mul(prod_poly, d_1[k], y_1[k]);
-            add(d1_y, d1_y, prod_poly);
-        }
-
-        for(k=0; k<(n256 + tau_Com); k++)
-        {
-            mul(prod_poly, d_1[2*m1 + k], minus_B_y2[k]);
-            add(d1_y, d1_y, prod_poly);
-        }
+        // 3rd addend of f1, d_1^T*y = F_mu^T*y_1 + v_y2^T*y_2  (see row 31)
+        poly_mult_hat_opt_to(d1_y, F_mu, y_1, scratch_poly);
+        poly_mult_hat_opt_to(prod_poly, v_y2, y_2, scratch_poly);
+        add(d1_y, d1_y, prod_poly);
 
         add(f1, f1, d1_y);
         ModPhi_hat_q_inplace(f1);
@@ -769,8 +773,8 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
     ulong               i, j, k;
     Mat<zz_pX>          B;
     vec_zz_pX           u, t_B, mu, z_B, tmp_vec, tmp_vec2;
-    vec_zz_pX           d_1, sigma_z_1;
-    zz_pX               c, acc, delta, d1_z, d_0, sum_sigma_e_u, g, prod_poly, scratch_poly;
+    vec_zz_pX           sigma_z_1;
+    zz_pX               c, acc, delta, lin_acc, d_0, sum_sigma_e_u, g, prod_poly, scratch_poly;
     Mat<zz_pX>          F_hat, L_hat;
     mat_zz_p            gamma;
     vector<TernaryCoeffStructure> R_goth(256);
@@ -792,7 +796,6 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
     const ulong         m2          = m2_Com;                                       // m_2 for Π^Com_NIZK
     const ulong         d_d_hat     = (d0/d_hat);
     const ulong         n256        = (256/d_hat);
-    const ulong         m1_n256_tau = 2*m1 + 2*(n256 + tau_Com);
     const int           nbits       = ceil(log2(conv<double>(q1_hat-1)));
 
     // Initialise the "goth" constants
@@ -958,7 +961,7 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
 
     // 16. z ← (z_1; σ(z_1); (c*t_B − B*z_2); σ(c*t_B − B*z_2)),     z ∈ R^^(2*m1 + 2*(256/d_hat + tau))_(q_hat)
     // NOTE: z is not built explicitly. Only z_1, σ(z_1) and z_B = (c*t_B − B*z_2) are needed:
-    //       the entries of d_1 that multiply σ(z_1) and σ(z_B) are zero (2nd and 5th entries of d_1)
+    //       the entries of d_1 that multiply σ(z_1) and σ(z_B) are zero (2nd and 5th entries of d_1, see row 18)
     sigma_map(sigma_z_1, Pi.z_1, d_hat);
 
     z_B.SetLength(n256 + tau_Com);
@@ -984,7 +987,7 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
     //           F_i = Σ_j gamma[i][j]·σ(r_j) + Σ_j gamma[i][256+j]·σ(p_j)      ∈ R^^(m1)_(q_hat)
     //           L_i = Σ_j gamma[i][j]·σ(e_j)                                   ∈ R^^(256/d_hat)_(q_hat)
     //       built coefficient by coefficient (no polynomial products, no σ(r_j), σ(p_j), σ(e_j) matrices).
-    //       They give the 1st and 3rd entries of d_1.
+    //       They give the 1st and 3rd entries of d_1 (see row 18).
     F_hat.SetDims(tau_Com, m1);
     L_hat.SetDims(tau_Com, n256);
 
@@ -1037,43 +1040,32 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
     }
 
 
-    // 18. Construction of d_1 ∈ R^^(2*m1+2(256/d_hat+τ))_(q_hat)
-    d_1.SetLength(m1_n256_tau);
+    // 18. d_1 ∈ R^^(2*m1+2(256/d_hat+τ))_(q_hat) is not built explicitly (as in Verify_ISIS).
+    //     Its non-zero entries are Σ_i μ_i·F_i (1st), Σ_i μ_i·L_i (3rd) and μ (4th), so
+    //         d_1^T*z = Σ_i μ_i·( F_i^T*z_1 + L_i^T*z_B[0..256/d_hat) + z_B[256/d_hat + i] ) =: lin_acc
+    //     computed directly, without the products μ_i·F_i and μ_i·L_i.
+    clear(lin_acc);
 
-    for(i=0; i<m1_n256_tau; i++)
-    {
-        clear(d_1[i]);
-    }    
-
-    // 1st entry of d_1 (m1 polynomials):  Σ_i μ_i·F_i
     for(i=0; i<tau_Com; i++)
     {
-        for(k=0; k<m1; k++)        
-        {
-            d_1[k] += ModPhi_hat_q( mu[i] * F_hat[i][k] ); 
-        }               
-    }
+        // acc = F_i^T*z_1 + L_i^T*z_B[0..256/d_hat) + z_B[256/d_hat + i]
+        poly_mult_hat_opt_to(acc, F_hat[i], Pi.z_1, scratch_poly);
 
-    // NOTE: skip 2nd entry of d_1 (m1 zeros)
-
-    // 3rd entry of d_1 (256/d_hat polynomials):  Σ_i μ_i·L_i
-    for(i=0; i<tau_Com; i++)
-    {
-        for(k=0; k<n256; k++)        
+        for(k=0; k<n256; k++)
         {
-            d_1[(2*m1)+k] += ModPhi_hat_q( mu[i] * L_hat[i][k] );             
+            mul(prod_poly, L_hat[i][k], z_B[k]);
+            add(acc, acc, prod_poly);
         }
+
+        add(acc, acc, z_B[n256 + i]);
+        ModPhi_hat_q_inplace(acc);
+
+        // lin_acc += μ_i·acc
+        mul(prod_poly, mu[i], acc);
+        add(lin_acc, lin_acc, prod_poly);
     }
 
-    // 4th entry of d_1 (tau_Com polynomials)    
-    k = 0;
-
-    for(i=(2*m1 + n256); i<(2*m1 + n256 + tau_Com); i++) 
-    {
-        d_1[i] = mu[k];
-        k++;    
-    }
-    // NOTE: skip 5th entry of d_1 (256/d_hat + tau_Com zeros)
+    ModPhi_hat_q_inplace(lin_acc);
 
 
     // 19. Definition of d_0 ∈ R^_(q_hat)
@@ -1184,31 +1176,22 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
     mul(acc, acc, delta);
     ModPhi_hat_q_inplace(acc);
 
-    // 2nd addend (c * d_1^T * z), with d_1^T * z on the non-zero entries of d_1 (1st, 3rd and 4th entries)
-    clear(d1_z);
-
-    for(k=0; k<m1; k++)
-    {
-        mul(prod_poly, d_1[k], Pi.z_1[k]);
-        add(d1_z, d1_z, prod_poly);
-    }
-
-    for(k=0; k<(n256 + tau_Com); k++)
-    {
-        mul(prod_poly, d_1[2*m1 + k], z_B[k]);
-        add(d1_z, d1_z, prod_poly);
-    }
-
-    ModPhi_hat_q_inplace(d1_z);
-    mul(prod_poly, c, d1_z);
+    // 2nd addend (c * d_1^T * z), 3rd addend (c^2 * d_0) and 4th addend −(c*t − b^T*z_2),
+    // with only 2 products by c (as in Verify_ISIS):
+    //
+    //     c*lin_acc + c^2*d_0 − c*t + b^T*z_2  =  c * ( lin_acc − t + c*d_0 ) + b^T*z_2
+    //
+    // NOTE: lin_acc = d_1^T * z (row 18)
+    mul(prod_poly, c, d_0);
+    ModPhi_hat_q_inplace(prod_poly);
+    add(prod_poly, prod_poly, lin_acc);
+    sub(prod_poly, prod_poly, Pi.t);
+    mul(prod_poly, c, prod_poly);
     ModPhi_hat_q_inplace(prod_poly);
     add(acc, acc, prod_poly);
 
-    // 3rd addend (c^2 * d_0)
-    acc += ModPhi_hat_q( ModPhi_hat_q( sqr(c) ) * d_0 );
-      
-    // 4rd addend −(c*t − b^T * z_2)
-    acc -= ( ModPhi_hat_q( c * Pi.t ) - poly_mult_hat(crs[4][0], Pi.z_2) );
+    poly_mult_hat_opt_to(prod_poly, crs[4][0], Pi.z_2, scratch_poly);
+    add(acc, acc, prod_poly);
     
     if (acc != Pi.f0)
     {
