@@ -422,7 +422,7 @@ void Prove_Com(uint8_t** Pi_ptr, const uint8_t* seed_crs, const CRS_t& crs, cons
     {
         for(i=0; i<tau_Com; i++)
         {
-            add_scaled_sigma_from_coeffs(F_hat[i], P[j], gamma[i][256+j], m1, d_hat);
+            sigma_vec_from_coeffs(F_hat[i], P[j], gamma[i][256+j], m1, d_hat);
         }
     }
 
@@ -1019,7 +1019,7 @@ long Verify_Com(const uint8_t* seed_crs, const CRS_t& crs, const uint8_t* seed_i
     {
         for(i=0; i<tau_Com; i++)
         {
-            add_scaled_sigma_from_coeffs(F_hat[i], P[j], gamma[i][256+j], m1, d_hat);
+            sigma_vec_from_coeffs(F_hat[i], P[j], gamma[i][256+j], m1, d_hat);
         }
     }
 
