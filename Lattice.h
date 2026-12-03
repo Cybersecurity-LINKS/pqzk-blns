@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#ifndef BLNS_RANDOM_H
-#define BLNS_RANDOM_H
+#ifndef BLNS_LATTICE_H
+#define BLNS_LATTICE_H
 
 #include "params.h"
 #include "Utils.h"

@@ -671,6 +671,67 @@ void sigma_poly_no_alloc(zz_pX& N, const zz_pX& M, const ulong& d)
     // return N;
 }
 
+
+//==============================================================================
+// sigma_vec_from_coeffs - Reads coeffs as m polynomials of d coefficients each
+//                         (as Coeffs^-1) and adds g·σ of each of them to F:
+//                         F[k] += g·σ( Σ_t coeffs[k·d + t]·X^t ),   k ∈ [m]
+//
+//      No polynomial products: one scalar multiplication per coefficient.
+//
+// Inputs:
+// - coeffs:    coefficient vector, coeffs ∈ Z^(m*d)_(q_hat)
+// - g:         scalar weight
+// - m:         number of polynomials in coeffs and F
+// - d:         number of coefficients per polynomial
+//
+// Output:
+// - F:         F ∈ R^^(m)_(q_hat), each F[k] must already have d coefficients (rep length d)
+//==============================================================================
+void sigma_vec_from_coeffs(vec_zz_pX& F, const vec_zz_p& coeffs, const zz_p& g, const ulong m, const ulong d)
+{
+    for(ulong k=0; k<m; k++)
+    {
+        zz_p*       rep = F[k].rep.elts();
+        const zz_p* src = coeffs.elts() + k*d;
+
+        rep[0] += g * src[0];
+
+        for(ulong t=1; t<d; t++)
+        {
+            rep[d - t] -= g * src[t];
+        }
+    }
+}
+
+
+//==============================================================================
+// sigma_poly_from_coeffs - Returns σ of the polynomial whose d coefficients are
+//                          coeffs[off], ..., coeffs[off + d - 1]:
+//
+//                          out = σ( Σ_t coeffs[off + t]·X^t ) = coeffs[off] - Σ_{t>=1} coeffs[off + t]·X^(d-t)
+//
+// Inputs:
+// - coeffs:    coefficient vector
+// - off:       index of the first coefficient
+// - d:         number of coefficients of the polynomial
+//
+// Output:
+// - out:       polynomial in R^_(q_hat) (overwritten)
+//==============================================================================
+void sigma_poly_from_coeffs(zz_pX& out, const vec_zz_p& coeffs, const ulong off, const ulong d)
+{
+    out.rep.SetLength(d);
+    out.rep[0] = coeffs[off];
+
+    for(ulong t=1; t<d; t++)
+    {
+        out.rep[d - t] = -coeffs[off + t];
+    }
+
+    out.normalize();
+}
+
 //=====================================================================================
 // poly_mult  -  scalar product between two vectors of polynomials of length d0.
 //=====================================================================================
@@ -747,42 +808,8 @@ void poly_mult_hat_opt_to(zz_pX& out,
 
     ModPhi_hat_q_inplace(out);
 }
-// static inline void add_negacyclic_shift(
-//     zz_pX& out,
-//     const zz_pX& a,
-//     const uint8_t shift,
-//     const bool plus,
-//     const long d)
-// {
-//     assert(d > 0 && d <= 128);
-//     assert(static_cast<long>(shift) < d);
-//     assert(deg(a) < d);
 
-//     for (long t = 0; t <= deg(a); ++t)
-//     {
-//         const zz_p& ai = a[t];
-
-//         long pos = t + static_cast<long>(shift);
-
-//         if (pos < d)
-//         {
-//             if (plus)
-//                 out[pos] += ai;
-//             else
-//                 out[pos] -= ai;
-//         }
-//         else
-//         {
-//             pos -= d;
-
-//             if (plus)
-//                 out[pos] -= ai;
-//             else
-//                 out[pos] += ai;
-//         }
-//     }
-// }
-static inline void add_negacyclic_shift(
+void add_negacyclic_shift(
     zz_pX& out,
     const zz_pX& a,
     const uint8_t shift,
@@ -832,6 +859,87 @@ static inline void add_negacyclic_shift(
             destination[t + shift_long - d] += source[t];
         }
     }
+}
+
+void clear_poly_fixed_length(
+    zz_pX& polynomial,
+    const long d
+)
+{
+    polynomial.rep.SetLength(d);
+
+    for (long j = 0; j < d; ++j)
+    {
+        clear(polynomial.rep[j]);
+    }
+}
+
+
+//==============================================================================
+// beta_shift_polys - Collapse the d-1 bimodal sign constraints into two polynomials.
+//
+// The constraints beta_3[k] = 0 (k = 1, ..., d-1) are combined with weights delta[k-1]
+// through the linear forms L_k(z) = 1/2 * ( X^(-k) * z + X^k * sigma(z) ).
+// Since the ring is commutative:
+//
+//   sum_k delta[k-1] * L_k(z) = 1/2 * ( z * P_neg + sigma(z) * P_pos ),
+//
+//   P_neg = sum_{k=1}^{d-1} delta[k-1] * X^(-k),
+//   P_pos = sum_{k=1}^{d-1} delta[k-1] * X^k        (mod X^d + 1).
+//
+// P_neg and P_pos depend only on (mu, gamma), so they are built once per proof
+// (only shifts and additions), and each evaluation of the sum costs 2 products
+// instead of d-1.
+//
+// Input:
+// - delta:   d-1 polynomials (delta[k-1] is the weight of constraint k), reduced mod X^d + 1
+// - d:       ring degree (d_hat)
+//
+// Output:
+// - P_neg, P_pos: polynomials reduced mod X^d + 1
+//==============================================================================
+void beta_shift_polys(zz_pX& P_neg, zz_pX& P_pos, const vec_zz_pX& delta, const long d)
+{
+    assert(delta.length() == d - 1);
+
+    clear_poly_fixed_length(P_neg, d);
+    clear_poly_fixed_length(P_pos, d);
+
+    for (long k = 1; k < d; ++k)
+    {
+        // X^(-k) * delta = -X^(d-k) * delta   (negacyclic ring)
+        add_negacyclic_shift(P_neg, delta[k - 1], static_cast<uint8_t>(d - k), false, d);
+
+        // X^k * delta
+        add_negacyclic_shift(P_pos, delta[k - 1], static_cast<uint8_t>(k), true, d);
+    }
+
+    P_neg.normalize();
+    P_pos.normalize();
+}
+
+
+//==============================================================================
+// beta_linear_forms_sum - out = 1/2 * ( b * P_neg + sigma_b * P_pos )  mod (X^d_hat + 1, q)
+//
+// Evaluates sum_k delta[k-1] * L_k(b) with P_neg, P_pos from beta_shift_polys().
+//
+// Input:
+// - b, sigma_b:    polynomial and its automorphism sigma(b)
+// - P_neg, P_pos:  output of beta_shift_polys()
+// - inverse_two:   1/2 mod q
+// - scratch:       temporary polynomial (must be different from out)
+//==============================================================================
+void beta_linear_forms_sum(zz_pX& out, const zz_pX& b, const zz_pX& sigma_b, const zz_pX& P_neg, const zz_pX& P_pos, const zz_p& inverse_two, zz_pX& scratch)
+{
+    assert(&out != &scratch);
+
+    mul(out, b, P_neg);
+    mul(scratch, sigma_b, P_pos);
+    add(out, out, scratch);
+    mul(out, out, inverse_two);
+
+    ModPhi_hat_q_inplace(out);
 }
 
 static inline void add_mul_ternary_block(

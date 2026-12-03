@@ -62,10 +62,19 @@ void ternary_poly_mul_to(
     const long block,
     const long d);
 
+void clear_poly_fixed_length(
+    zz_pX& polynomial,
+    const long d
+);
+void add_negacyclic_shift(zz_pX& out,const zz_pX& a,const uint8_t shift,const bool plus,const long d);
+void beta_shift_polys(zz_pX& P_neg, zz_pX& P_pos, const vec_zz_pX& delta, const long d);
+void beta_linear_forms_sum(zz_pX& out, const zz_pX& b, const zz_pX& sigma_b, const zz_pX& P_neg, const zz_pX& P_pos, const zz_p& inverse_two, zz_pX& scratch);
 void        sigma_map(vec_zz_pX& N, const vec_zz_pX& M, const ulong& d);
 void        sigma_map_opt(vec_zz_pX& N, const vec_zz_pX& M, const ulong& d);
 void        sigma_map_opt_no_alloc(vec_zz_pX& N, const vec_zz_pX& M, const ulong& d);
 void        sigma_poly(zz_pX& N, const zz_pX& M, const ulong& d);
+void        sigma_vec_from_coeffs(vec_zz_pX& F, const vec_zz_p& coeffs, const zz_p& g, const ulong m, const ulong d);
+void        sigma_poly_from_coeffs(zz_pX& out, const vec_zz_p& coeffs, const ulong off, const ulong d);
 
 zz_pX       poly_mult(     const vec_zz_pX& f, const vec_zz_pX& g );
 zz_pX       poly_mult_hat( const vec_zz_pX& f, const vec_zz_pX& g );
