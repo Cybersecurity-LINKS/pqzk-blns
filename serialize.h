@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#ifndef BLNS_SERIALIZE_H
+#define BLNS_SERIALIZE_H
+
 #include "params.h"
 
 
@@ -80,10 +83,6 @@ void deserialize_minbits_vec_zz_p(vec_zz_p& p, const long l, const int nbits, co
 
 
 // bit-packed fixed-width encodings (see serialize.cc for the format)
-// NOTE: guarded because this header has no global include guard
-#ifndef BLNS_SERIALIZE_PACKED_H
-#define BLNS_SERIALIZE_PACKED_H
-
 enum PackMode { PACK_UNIFORM, PACK_CENTERED };
 
 size_t calc_ser_size_packed(const long cnt, const int nbits);
@@ -97,4 +96,4 @@ bool unpack_vec_zz_p(vec_zz_p& p, const long l, const int nbits, const PackMode 
 bool pack_vec_UL(uint8_t* v, const size_t s, const long l, const int nbits, const vec_UL& p);
 bool unpack_vec_UL(vec_UL& p, const long l, const int nbits, const uint8_t* v, const size_t s);
 
-#endif // BLNS_SERIALIZE_PACKED_H
+#endif // BLNS_SERIALIZE_H
