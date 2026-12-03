@@ -15,6 +15,55 @@
 #include "ISIS.h"
 #include <atomic>
 
+
+//==============================================================================
+// Proof encoding helpers (shared by Prove_ISIS and Verify_ISIS)
+//
+// Proof layout (bit-packed, see pack_* functions in serialize.cc):
+//   valid | t_A | t_y | t_beta3 | z_3 | t_g | h | t | f0 | c | z_1 | z_2
+//
+// - t_A, t_y, t_beta3, t_g, h, t, f0: uniform mod q2_hat, nbits = ceil(log2(q2_hat-1)) bits each
+// - z_1, z_2, z_3: centered, fixed width derived from the verifier norm bounds
+// - c: the challenge is sent instead of w (as in Dilithium / LNP22);
+//      the verifier recomputes w = A_1*z_1 + A_2*z_2 - c*t_A and checks c against the hash
+//==============================================================================
+
+// Squared L2 bounds checked by the verifier (step 21.1) and bit widths of the
+// centered encodings of z_1, z_2, z_3.
+// Since |z_i[j]| <= ||z_i||_2 <= floor(sqrt(B2_i)) < 2^(nbits_zi - 1),
+// every z_i accepted by the verifier fits in nbits_zi bits (two's complement).
+typedef struct
+{
+    ZZ      B2_1, B2_2, B2_3;
+    int     nbits_z1, nbits_z2, nbits_z3;
+} ISIS_Z_BOUNDS_t;
+
+static void ISIS_z_bounds(ISIS_Z_BOUNDS_t& zb, const vec_ZZ& Bounds, const ulong m1, const ulong m2)
+{
+    // Square of B_goth = sqrt(B_goth_s^2 + B_goth_r^2 + t0)
+    const ZZ  B_goth2   = Bounds[0] + Bounds[1] + t0;
+
+    // s1_goth = alpha_1*nu0*B_goth
+    // s2_goth = alpha_2*nu0*sqrt(m2*d_hat)
+    // s3_goth = alpha_3_ISIS*w_max(lambda0)*B_goth
+    // NOTE: all values are squared, to avoid sqrt and floating points
+    const ZZ  s1_goth2  = sqr(ZZ(alpha_1)  * ZZ(nu0))   * B_goth2;
+    const ZZ  s2_goth2  = sqr(ZZ(alpha_2)  * ZZ(nu0))   * ( m2 * ZZ(d_hat) );
+    const ZZ  s3_goth2  = sqr(ZZ(alpha_3_ISIS)) * ZZ(w_max2) * B_goth2;
+
+    zb.B2_1 = s1_goth2 * ( 2*m1*ZZ(d_hat) );
+    zb.B2_2 = s2_goth2 * ( 2*m2*ZZ(d_hat) );
+    zb.B2_3 = RoundToZZ( sqr(RR(1.7)) * conv<RR>(s3_goth2) * RR(256) );
+    // NOTE:  B2_3 is a floating point (due to 1.7 factor), rounded to nearest integer
+
+    zb.nbits_z1 = NumBits(SqrRoot(zb.B2_1)) + 1;
+    zb.nbits_z2 = NumBits(SqrRoot(zb.B2_2)) + 1;
+    zb.nbits_z3 = NumBits(SqrRoot(zb.B2_3)) + 1;
+}
+
+// Size in bytes of the encoded challenge c (see pack_challenge in Hash.cc)
+static const size_t len_c = calc_ser_size_challenge();
+
 long  idx_ISIS; // Global variable, for benchmarking purposes
 
 
@@ -338,22 +387,26 @@ void Prove_ISIS(uint8_t** Pi_ptr, const uint8_t* nonce, const uint8_t* seed_crs,
     delete[] buffer;
     
 
-    // Compute the number of bytes for each component of the proof Pi
-    len_valid = 1;                                                 // uint8     - 1 byte
-    len_t_A = calc_ser_size_vec_poly_minbyte(n, d_hat, nbits);     // vec_zz_pX
-    len_t_y = calc_ser_size_vec_poly_minbyte(n256, d_hat, nbits);  // vec_zz_pX
-    len_t_beta3 = calc_ser_size_poly_minbyte(d_hat, nbits);
-    len_t_g = calc_ser_size_vec_poly_minbyte(tau_ISIS, d_hat, nbits);  // vec_zz_pX
-    len_w   = calc_ser_size_vec_poly_minbyte(n, d_hat, nbits);     // vec_zz_pX
-    len_z_3 = calc_ser_size_vec_zz_p_minbyte(256, nbits);          // vec_zz_p
-    len_h   = calc_ser_size_vec_poly_minbyte(tau_ISIS, d_hat, nbits);  // vec_zz_pX
-    //len_h   = calc_ser_size_vec_poly_minbyte(tau_folded, d_hat, nbits);  // vec_zz_pX
-    len_t   = calc_ser_size_poly_minbyte(d_hat, nbits);            // zz_pX
-    len_f0  = calc_ser_size_poly_minbyte(d_hat, nbits);            // zz_pX
-    len_z_1 = calc_ser_size_vec_poly_minbyte(m1, d_hat, nbits);    // vec_zz_pX
-    len_z_2 = calc_ser_size_vec_poly_minbyte(m2, d_hat, nbits);    // vec_zz_pX
+    // Norm bounds of the verifier and bit widths of z_1, z_2, z_3
+    ISIS_Z_BOUNDS_t zb;
+    ISIS_z_bounds(zb, Bounds, m1, m2);
 
-    len_Pi = len_valid + len_t_A + len_t_y + len_t_beta3 + len_t_g + len_w + len_z_3 + len_h + len_t + len_f0 + len_z_1 + len_z_2;
+    // Compute the number of bytes for each component of the proof Pi (bit-packed)
+    len_valid = 1;                                                       // uint8     - 1 byte
+    len_t_A = calc_ser_size_packed(n * d_hat, nbits);                    // vec_zz_pX
+    len_t_y = calc_ser_size_packed(n256 * d_hat, nbits);                 // vec_zz_pX
+    len_t_beta3 = calc_ser_size_packed(d_hat, nbits);                    // zz_pX
+    len_t_g = calc_ser_size_packed(tau_ISIS * d_hat, nbits);             // vec_zz_pX
+    len_w   = calc_ser_size_packed(n * d_hat, nbits);                    // vec_zz_pX, hashed but NOT sent
+    len_z_3 = calc_ser_size_packed(256, zb.nbits_z3);                    // vec_zz_p,  centered
+    len_h   = calc_ser_size_packed(tau_ISIS * d_hat, nbits);             // vec_zz_pX
+    len_t   = calc_ser_size_packed(d_hat, nbits);                        // zz_pX
+    len_f0  = calc_ser_size_packed(d_hat, nbits);                        // zz_pX
+    len_z_1 = calc_ser_size_packed(m1 * d_hat, zb.nbits_z1);             // vec_zz_pX, centered
+    len_z_2 = calc_ser_size_packed(m2 * d_hat, zb.nbits_z2);             // vec_zz_pX, centered
+
+    // NOTE: the challenge c (len_c bytes) is sent instead of w
+    len_Pi = len_valid + len_t_A + len_t_y + len_t_beta3 + len_t_g + len_z_3 + len_h + len_t + len_f0 + len_c + len_z_1 + len_z_2;
     #ifdef VERBOSE
     cout << "  Size Pi:  " << len_Pi << " Bytes" << endl; 
     #endif
@@ -455,17 +508,25 @@ void Prove_ISIS(uint8_t** Pi_ptr, const uint8_t* nonce, const uint8_t* seed_crs,
         Pi_bytes[0] = 0;
         Pi_bytes += len_valid;
 
-        // Serialize (t_A, t_y) in the proof Pi and Hash a_1 ← (t_A, t_y)
-        serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_t_A, n, d_hat, nbits, Pi.t_A);
+        // Serialize (t_A, t_y, t_beta3) in the proof Pi and Hash a_1 ← (t_A, t_y, t_beta3)
+        if (!pack_vec_poly_zz_pX(Pi_bytes, len_t_A, n, d_hat, nbits, PACK_UNIFORM, Pi.t_A))
+        {
+            throw std::logic_error("Prove_ISIS: cannot serialize t_A");
+        }
         Hash_Update(&state, Pi_bytes, len_t_A);
         Pi_bytes += len_t_A;
 
-        serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_t_y, n256, d_hat, nbits, Pi.t_y);
+        if (!pack_vec_poly_zz_pX(Pi_bytes, len_t_y, n256, d_hat, nbits, PACK_UNIFORM, Pi.t_y))
+        {
+            throw std::logic_error("Prove_ISIS: cannot serialize t_y");
+        }
         Hash_Update(&state, Pi_bytes, len_t_y);
         Pi_bytes += len_t_y;
 
-        // New transcript element t_beta.
-        serialize_minbyte_poly_zz_pX(Pi_bytes, len_t_beta3, d_hat, nbits, Pi.t_beta3);
+        if (!pack_poly_zz_pX(Pi_bytes, len_t_beta3, d_hat, nbits, PACK_UNIFORM, Pi.t_beta3))
+        {
+            throw std::logic_error("Prove_ISIS: cannot serialize t_beta3");
+        }
         Hash_Update(&state, Pi_bytes, len_t_beta3);
         Pi_bytes += len_t_beta3;
 
@@ -516,6 +577,14 @@ void Prove_ISIS(uint8_t** Pi_ptr, const uint8_t* nonce, const uint8_t* seed_crs,
         // 22. b3 ← BimodalRej (z_3, R_goth * s_1, s3_goth, M_3),    b3 ∈ {0, 1}
         // NOTE: M_3 = exp(1/(2*alpha_3^2)) is passed as log(M_3)
         b3 = BimodalRej_v_zzp(Pi.z_3, coeffs_R_goth_mult_s1, q2_hat, s3_goth, log_M_3);
+
+        // Extra abort (as in LNP22): z_3 is output only if ||z_3||^2 <= B_goth_3^2,
+        // i.e. only if the verifier norm check passes. This also guarantees that
+        // z_3 fits in its fixed-width encoding (nbits_z3 bits per coefficient).
+        if ((b3 == 1) && (Norm2m(Pi.z_3, q2_hat) > zb.B2_3))
+        {
+            b3 = 0;
+        }
     } // End of while loop (row 11)
 
     #ifdef ENABLE_TIMING_PROVE
@@ -554,10 +623,20 @@ void Prove_ISIS(uint8_t** Pi_ptr, const uint8_t* nonce, const uint8_t* seed_crs,
     }
 
     // 25. a_2 ← (z_3, t_g)
-    serialize_minbyte_vec_zz_p(Pi_bytes, len_z_3, 256, nbits, Pi.z_3);
+    if (b3 == 1)
+    {
+        if (!pack_vec_zz_p(Pi_bytes, len_z_3, 256, zb.nbits_z3, PACK_CENTERED, Pi.z_3))
+        {
+            throw std::logic_error("Prove_ISIS: z_3 does not fit in its encoding");
+        }
+    }
+    // NOTE: if b3 == 0 (idx reached N1) the proof is invalid and z_3 is not serialized
     Hash_Update(&state, Pi_bytes, len_z_3);
     Pi_bytes += len_z_3;
-    serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_t_g, tau_ISIS, d_hat, nbits, Pi.t_g);
+    if (!pack_vec_poly_zz_pX(Pi_bytes, len_t_g, tau_ISIS, d_hat, nbits, PACK_UNIFORM, Pi.t_g))
+    {
+        throw std::logic_error("Prove_ISIS: cannot serialize t_g");
+    }
     Hash_Update(&state, Pi_bytes, len_t_g);
     Pi_bytes += len_t_g;
 
@@ -962,7 +1041,10 @@ void Prove_ISIS(uint8_t** Pi_ptr, const uint8_t* nonce, const uint8_t* seed_crs,
     #endif 
 
     // 30. a_3 ← h,   a_3 ∈ R^^(τ)_(q_hat)
-    serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_h, tau_ISIS, d_hat, nbits, Pi.h);
+    if (!pack_vec_poly_zz_pX(Pi_bytes, len_h, tau_ISIS, d_hat, nbits, PACK_UNIFORM, Pi.h))
+    {
+        throw std::logic_error("Prove_ISIS: cannot serialize h");
+    }
     Hash_Update(&state, Pi_bytes, len_h);
     Pi_bytes += len_h;
 
@@ -1201,6 +1283,9 @@ void Prove_ISIS(uint8_t** Pi_ptr, const uint8_t* nonce, const uint8_t* seed_crs,
         sigma_y_1[j].SetLength(d_hat);
     }
 
+    // w is hashed but not sent in the proof: it is serialized in a separate buffer
+    vector<uint8_t> w_bytes(len_w);
+
     while((rst == 0) && (idx < N1))
     {
         // NOTE: restore the pointer to Pi and the status structure of the Hash function
@@ -1436,13 +1521,22 @@ void Prove_ISIS(uint8_t** Pi_ptr, const uint8_t* nonce, const uint8_t* seed_crs,
         // NOTE: D2_y = (D2_2_1 * y_1) was already computed in row 44 (1st addend of f1)
 
         // 47. a_4 ← (t, w, f0)
-        serialize_minbyte_poly_zz_pX(Pi_bytes, len_t, d_hat, nbits, Pi.t);
+        // NOTE: t and f0 are written in the proof, w only in w_bytes (hashed, not sent)
+        if (!pack_poly_zz_pX(Pi_bytes, len_t, d_hat, nbits, PACK_UNIFORM, Pi.t))
+        {
+            throw std::logic_error("Prove_ISIS: cannot serialize t");
+        }
         Hash_Update(&state, Pi_bytes, len_t);
         Pi_bytes += len_t;
-        serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_w, n, d_hat, nbits, Pi.w);
-        Hash_Update(&state, Pi_bytes, len_w);
-        Pi_bytes += len_w;
-        serialize_minbyte_poly_zz_pX(Pi_bytes, len_f0, d_hat, nbits, Pi.f0);
+        if (!pack_vec_poly_zz_pX(w_bytes.data(), len_w, n, d_hat, nbits, PACK_UNIFORM, Pi.w))
+        {
+            throw std::logic_error("Prove_ISIS: cannot serialize w");
+        }
+        Hash_Update(&state, w_bytes.data(), len_w);
+        if (!pack_poly_zz_pX(Pi_bytes, len_f0, d_hat, nbits, PACK_UNIFORM, Pi.f0))
+        {
+            throw std::logic_error("Prove_ISIS: cannot serialize f0");
+        }
         Hash_Update(&state, Pi_bytes, len_f0);
         Pi_bytes += len_f0;
 
@@ -1489,6 +1583,13 @@ void Prove_ISIS(uint8_t** Pi_ptr, const uint8_t* nonce, const uint8_t* seed_crs,
         // 52. rst ← b1*b2
         rst = b1*b2;
 
+        // Extra abort (as in LNP22): output (z_1, z_2) only if the verifier norm
+        // checks pass. This also guarantees that z_1, z_2 fit in their fixed-width encodings.
+        if ((rst == 1) && ((Norm2Xm(Pi.z_1, d_hat, q2_hat) > zb.B2_1) || (Norm2Xm(Pi.z_2, d_hat, q2_hat) > zb.B2_2)))
+        {
+            rst = 0;
+        }
+
     } // End of while loop (row 39)
 
 
@@ -1500,13 +1601,25 @@ void Prove_ISIS(uint8_t** Pi_ptr, const uint8_t* nonce, const uint8_t* seed_crs,
     // 53. if rst = 1 then
     if (rst == 1)
     {
-        // 54. π ← (t_A, t_y, z_3, t_g, h, t, w, f0, z_1, z_2)
-        // NOTE:   (t_A, t_y, z_3, t_g, h, t, w, f0) already serialized in Pi_bytes
+        // 54. π ← (t_A, t_y, t_beta3, z_3, t_g, h, t, f0, c, z_1, z_2)
+        // NOTE:   (t_A, t_y, t_beta3, z_3, t_g, h, t, f0) already serialized in Pi_bytes
+        // NOTE:   c is sent instead of w, which the verifier recomputes as A_1*z_1 + A_2*z_2 - c*t_A
 
-        // Serialize z_1, z_2 in bytes at the end of the proof Pi
-        serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_z_1, m1, d_hat, nbits, Pi.z_1);
+        // Serialize c, z_1, z_2 in bytes at the end of the proof Pi
+        if (!pack_challenge(Pi_bytes, c))
+        {
+            throw std::logic_error("Prove_ISIS: cannot serialize c");
+        }
+        Pi_bytes += len_c;
+        if (!pack_vec_poly_zz_pX(Pi_bytes, len_z_1, m1, d_hat, zb.nbits_z1, PACK_CENTERED, Pi.z_1))
+        {
+            throw std::logic_error("Prove_ISIS: z_1 does not fit in its encoding");
+        }
         Pi_bytes += len_z_1;
-        serialize_minbyte_vec_poly_zz_pX(Pi_bytes, len_z_2, m2, d_hat, nbits, Pi.z_2);
+        if (!pack_vec_poly_zz_pX(Pi_bytes, len_z_2, m2, d_hat, zb.nbits_z2, PACK_CENTERED, Pi.z_2))
+        {
+            throw std::logic_error("Prove_ISIS: z_2 does not fit in its encoding");
+        }
         // Pi_bytes += len_z_2;
 
         // NOTE: additional flag, to identify a valid proof Pi
@@ -1565,7 +1678,7 @@ long Verify_ISIS(const uint8_t* nonce, const uint8_t* seed_crs, const CRS_t& crs
     zz_pX           lin_acc, r_acc;
     zz_pX           tmp_sub;
     zz_pX           beta_response, beta_response_squared, sigma_beta_response, P_neg, P_pos, R_mu_z1, b_z2, bbeta_z2, delta_4;
-    zz_pX           sigma_tmp, delta_1, delta_2, delta_3, product1 , product2, scratch_poly, acc, acc2, c, d_0, sum, z3z0, z4z1, z5z2;
+    zz_pX           sigma_tmp, delta_1, delta_2, delta_3, product1 , product2, scratch_poly, acc, acc2, c, c_hash, d_0, sum, z3z0, z4z1, z5z2;
     mat_zz_p        gamma;
     vec_zz_p        m_C;
     ZZ              B_goth_s2, B_goth_r2, B_goth2;
@@ -1607,16 +1720,13 @@ long Verify_ISIS(const uint8_t* nonce, const uint8_t* seed_crs, const CRS_t& crs
     B_goth_s2_p = conv<zz_p>(B_goth_s2);
     B_goth_r2_p = conv<zz_p>(B_goth_r2);
 
-    // s1_goth = alpha_1*nu0*B_goth
-    // s2_goth = alpha_2*nu0*sqrt(m2*d_hat)
-    // s3_goth = alpha_3_ISIS*w_max(lambda0)*B_goth
-    const ZZ  s1_goth2  = sqr(ZZ(alpha_1)  * ZZ(nu0))   * B_goth2;
-    const ZZ  s2_goth2  = sqr(ZZ(alpha_2)  * ZZ(nu0))   * ( m2 * ZZ(d_hat) );
-    const ZZ  s3_goth2  = sqr(ZZ(alpha_3_ISIS)) * ZZ(w_max2) * B_goth2;
-    const ZZ  B_goth2_1 = s1_goth2 * ( 2*m1*ZZ(d_hat) );
-    const ZZ  B_goth2_2 = s2_goth2 * ( 2*m2*ZZ(d_hat) );
-    const ZZ  B_goth2_3 = RoundToZZ( sqr(RR(1.7)) * conv<RR>(s3_goth2) * RR(256) );
-    // NOTE:  B_goth2_3 is a floating point (due to 1.7 factor), rounded to nearest integer
+    // Squared norm bounds B_goth_i^2 on z_1, z_2, z_3 and bit widths of their encodings
+    // NOTE: computed by ISIS_z_bounds, shared with the prover
+    ISIS_Z_BOUNDS_t zb;
+    ISIS_z_bounds(zb, Bounds, m1, m2);
+    const ZZ& B_goth2_1 = zb.B2_1;
+    const ZZ& B_goth2_2 = zb.B2_2;
+    const ZZ& B_goth2_3 = zb.B2_3;
     const zz_p inverse_two = inv(conv<zz_p>(2));
 
     //t2-t1 TIME
@@ -1673,23 +1783,19 @@ long Verify_ISIS(const uint8_t* nonce, const uint8_t* seed_crs, const CRS_t& crs
     #ifdef ENABLE_TIMING_VERIFY
     double t2 = GetWallTime();
     #endif
-    // Compute the number of bytes for each component of the proof Pi
-    len_valid = 1;                                                 // uint8     - 1 byte
-    len_t_A = calc_ser_size_vec_poly_minbyte(n, d_hat, nbits);     // vec_zz_pX
-    len_t_y = calc_ser_size_vec_poly_minbyte(n256, d_hat, nbits);  // vec_zz_pX
-    len_t_beta3 = calc_ser_size_poly_minbyte(d_hat, nbits);        // zz_pX
-    len_t_g = calc_ser_size_vec_poly_minbyte(tau_ISIS, d_hat, nbits);  // vec_zz_pX
-    len_w   = calc_ser_size_vec_poly_minbyte(n, d_hat, nbits);     // vec_zz_pX
-    len_z_3 = calc_ser_size_vec_zz_p_minbyte(256, nbits);
-    len_h   = calc_ser_size_vec_poly_minbyte(tau_ISIS, d_hat, nbits);  // vec_zz_pX          // vec_zz_p
-    //len_h   = calc_ser_size_vec_poly_minbyte(tau_ISIS/2, d_hat, nbits);  // vec_zz_pX
-    len_t   = calc_ser_size_poly_minbyte(d_hat, nbits);            // zz_pX
-    len_f0  = calc_ser_size_poly_minbyte(d_hat, nbits);            // zz_pX
-    len_z_1 = calc_ser_size_vec_poly_minbyte(m1, d_hat, nbits);    // vec_zz_pX
-    len_z_2 = calc_ser_size_vec_poly_minbyte(m2, d_hat, nbits);    // vec_zz_pX
-
-    // len_Pi = len_valid + len_t_A + len_t_y + len_t_g + len_w + len_z_3 + len_h + len_t + len_f0 + len_z_1 + len_z_2;
-    // cout << "  Size Pi:  " << len_Pi << " Bytes" << endl; 
+    // Compute the number of bytes for each component of the proof Pi (bit-packed, same layout as Prove_ISIS)
+    len_valid = 1;                                                       // uint8     - 1 byte
+    len_t_A = calc_ser_size_packed(n * d_hat, nbits);                    // vec_zz_pX
+    len_t_y = calc_ser_size_packed(n256 * d_hat, nbits);                 // vec_zz_pX
+    len_t_beta3 = calc_ser_size_packed(d_hat, nbits);                    // zz_pX
+    len_t_g = calc_ser_size_packed(tau_ISIS * d_hat, nbits);             // vec_zz_pX
+    len_w   = calc_ser_size_packed(n * d_hat, nbits);                    // vec_zz_pX, recomputed (NOT in Pi)
+    len_z_3 = calc_ser_size_packed(256, zb.nbits_z3);                    // vec_zz_p,  centered
+    len_h   = calc_ser_size_packed(tau_ISIS * d_hat, nbits);             // vec_zz_pX
+    len_t   = calc_ser_size_packed(d_hat, nbits);                        // zz_pX
+    len_f0  = calc_ser_size_packed(d_hat, nbits);                        // zz_pX
+    len_z_1 = calc_ser_size_packed(m1 * d_hat, zb.nbits_z1);             // vec_zz_pX, centered
+    len_z_2 = calc_ser_size_packed(m2 * d_hat, zb.nbits_z2);             // vec_zz_pX, centered
 
     // Deserialize the proof Pi
     Pi_bytes = *Pi_ptr;
@@ -1705,28 +1811,37 @@ long Verify_ISIS(const uint8_t* nonce, const uint8_t* seed_crs, const CRS_t& crs
     #ifdef ENABLE_TIMING_VERIFY
     double t3 = GetWallTime();
     #endif
-    deserialize_minbyte_vec_poly_zz_pX(Pi.t_A, n, d_hat, nbits, Pi_bytes, len_t_A);
+    // NOTE: every decoder rejects non-canonical encodings (values >= q2_hat,
+    //       c coefficients > xi0, non-zero padding bits)
+    bool decoded = true;
+    decoded = decoded && unpack_vec_poly_zz_pX(Pi.t_A, n, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_t_A);
     Pi_bytes += len_t_A;
-    deserialize_minbyte_vec_poly_zz_pX(Pi.t_y, n256, d_hat, nbits, Pi_bytes, len_t_y);
+    decoded = decoded && unpack_vec_poly_zz_pX(Pi.t_y, n256, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_t_y);
     Pi_bytes += len_t_y;
-    deserialize_minbyte_poly_zz_pX(Pi.t_beta3, d_hat, nbits, Pi_bytes, len_t_beta3);
+    decoded = decoded && unpack_poly_zz_pX(Pi.t_beta3, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_t_beta3);
     Pi_bytes += len_t_beta3;
-    deserialize_minbyte_vec_zz_p(Pi.z_3, 256, nbits, Pi_bytes, len_z_3);
+    decoded = decoded && unpack_vec_zz_p(Pi.z_3, 256, zb.nbits_z3, PACK_CENTERED, Pi_bytes, len_z_3);
     Pi_bytes += len_z_3;
-    deserialize_minbyte_vec_poly_zz_pX(Pi.t_g, tau_ISIS, d_hat, nbits, Pi_bytes, len_t_g);
+    decoded = decoded && unpack_vec_poly_zz_pX(Pi.t_g, tau_ISIS, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_t_g);
     Pi_bytes += len_t_g;
-    deserialize_minbyte_vec_poly_zz_pX(Pi.h, tau_ISIS, d_hat, nbits, Pi_bytes, len_h);
+    decoded = decoded && unpack_vec_poly_zz_pX(Pi.h, tau_ISIS, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_h);
     Pi_bytes += len_h;
-    deserialize_minbyte_poly_zz_pX(Pi.t, d_hat, nbits, Pi_bytes, len_t);
+    decoded = decoded && unpack_poly_zz_pX(Pi.t, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_t);
     Pi_bytes += len_t;
-    deserialize_minbyte_vec_poly_zz_pX(Pi.w, n, d_hat, nbits, Pi_bytes, len_w);
-    Pi_bytes += len_w;
-    deserialize_minbyte_poly_zz_pX(Pi.f0, d_hat, nbits, Pi_bytes, len_f0);
+    decoded = decoded && unpack_poly_zz_pX(Pi.f0, d_hat, nbits, PACK_UNIFORM, Pi_bytes, len_f0);
     Pi_bytes += len_f0;
-    deserialize_minbyte_vec_poly_zz_pX(Pi.z_1, m1, d_hat, nbits, Pi_bytes, len_z_1);
+    decoded = decoded && unpack_challenge(c, Pi_bytes);
+    Pi_bytes += len_c;
+    decoded = decoded && unpack_vec_poly_zz_pX(Pi.z_1, m1, d_hat, zb.nbits_z1, PACK_CENTERED, Pi_bytes, len_z_1);
     Pi_bytes += len_z_1;
-    deserialize_minbyte_vec_poly_zz_pX(Pi.z_2, m2, d_hat, nbits, Pi_bytes, len_z_2);
+    decoded = decoded && unpack_vec_poly_zz_pX(Pi.z_2, m2, d_hat, zb.nbits_z2, PACK_CENTERED, Pi_bytes, len_z_2);
     // Pi_bytes += len_z_2;
+
+    if (!decoded)
+    {
+        cerr << "ERROR! Pi is not correctly encoded" << endl;
+        return 0;
+    }
 
     // t3-t2 TIME
     #ifdef ENABLE_TIMING_VERIFY
@@ -1802,21 +1917,54 @@ long Verify_ISIS(const uint8_t* nonce, const uint8_t* seed_crs, const CRS_t& crs
     #endif
 
     // 14. c ← H(nonce, crs, x, a1, a2, a3, a4, 4),   c ∈ C ⊂ R^_(q_hat)
-    len_in = len_t + len_w + len_f0;
+    // NOTE: w is not in the proof. It is recomputed from the received challenge c as
+    //           w = A_1*z_1 + A_2*z_2 - c*t_A
+    //       and c is accepted only if c == H(..., (t, w, f0), 4).
+    //       This replaces the third condition A_1*z_1 + A_2*z_2 == w + c*t_A (21.3).
+    Pi.w.SetLength(n);
+
+    for (i = 0; i < n; ++i)
+    {
+        poly_mult_hat_opt_to(Pi.w[i], crs[1][i], Pi.z_2, scratch_poly);
+        poly_mult_hat_opt_to(product1, crs[0][i], Pi.z_1, scratch_poly);
+        add(Pi.w[i], Pi.w[i], product1);
+
+        mul(product2, c, Pi.t_A[i]);
+        ModPhi_hat_q_inplace(product2);
+
+        sub(Pi.w[i], Pi.w[i], product2);
+    }
+
+    vector<uint8_t> w_bytes(len_w);
+
+    if (!pack_vec_poly_zz_pX(w_bytes.data(), len_w, n, d_hat, nbits, PACK_UNIFORM, Pi.w))
+    {
+        cerr << "ERROR! Cannot serialize w" << endl;
+        return 0;
+    }
+
     #ifdef ENABLE_TIMING_VERIFY
     double thashupdt3_i = GetWallTime();
     #endif
-    Hash_Update(&state, Pi_bytes, len_in);
+    // a_4 ← (t, w, f0):  t and f0 are contiguous in Pi_bytes, w is in w_bytes
+    Hash_Update(&state, Pi_bytes, len_t);
+    Hash_Update(&state, w_bytes.data(), len_w);
+    Hash_Update(&state, Pi_bytes + len_t, len_f0);
     #ifdef ENABLE_TIMING_VERIFY
     double thashupdt3_e = GetWallTime();
     cout << "hashupdt3: " << thashupdt3_e-thashupdt3_i << endl;
     #endif
 
-    // Pi_bytes += len_in;
     #ifdef ENABLE_TIMING_VERIFY
     double tHISIS4_i = GetWallTime();
     #endif
-    HISIS4(c, &state);
+    HISIS4(c_hash, &state);
+
+    if (c_hash != c)
+    {
+        cerr << "Challenge check failed!" << endl;
+        return 0;
+    }
     // -----------------------------------------------------------------------------
     // b_z2     = b^T * z_2      (b = crs[4][0])    used only for the final term c*t - b^T*z_2.
     //
@@ -2255,27 +2403,8 @@ long Verify_ISIS(const uint8_t* nonce, const uint8_t* seed_crs, const CRS_t& crs
     #endif
 
     // 21.3 Third condition: A_1*z_1 + A_2*z_2 == w + c*t_A
-    // NOTE: equations in R^^(n)_(q_hat)
-
-
-
-    for (i = 0; i < n; ++i)
-    {
-        poly_mult_hat_opt_to(acc, crs[1][i], Pi.z_2, scratch_poly);
-        poly_mult_hat_opt_to(product1, crs[0][i], Pi.z_1, scratch_poly);
-        add(acc, acc, product1);
-
-        mul(product2, c, Pi.t_A[i]);
-        ModPhi_hat_q_inplace(product2);
-
-        add(acc2, Pi.w[i], product2);
-
-        if (acc != acc2)
-        {
-            cerr << "Third condition failed!" << endl;
-            return 0;
-        }
-    }
+    // NOTE: implied by the challenge check in step 14, since w is defined there
+    //       as A_1*z_1 + A_2*z_2 - c*t_A and c == H(..., w, ...) was verified
     
     #ifdef ENABLE_TIMING_VERIFY
     double tL_6 = GetWallTime();
